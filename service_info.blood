@@ -1,0 +1,1229 @@
+namespace mdns_sd
+
+/// Default TTL in seconds for host records (A, AAAA, SRV) per RFC 6762 §10.
+pub const DNS_HOST_TTL: u32 = 120
+
+/// Default TTL in seconds for non-host records (PTR, TXT) per RFC 6762 §10.
+pub const DNS_OTHER_TTL: u32 = 4500
+
+/// Shortest TTL accepted by `set_host_ttl` and `set_other_ttl`.
+pub const SERVICE_MIN_TTL: u32 = 10
+
+/// Longest TTL accepted by `set_host_ttl` and `set_other_ttl` (2^31 - 1 per RFC 2181 §8).
+pub const SERVICE_MAX_TTL: u32 = 0x7FFF_FFFF
+
+/// RFC 6762 §6 per-record, per-interface multicast rate-limit window (1000 ms).
+pub const MULTICAST_RATE_LIMIT_MILLIS: u64 = 1000
+
+/// RFC 6762 §6 rate-limit window for probe defenses (250 ms).
+pub const PROBE_DEFENSE_RATE_LIMIT_MILLIS: u64 = 250
+
+/// Escapes dots and backslashes in a DNS instance name per RFC 6763 §4.3.
+pub fn escape_instance_name(name: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(name.len() + 10)
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        if ch == '.' || ch == '\\' {
+            b.push_byte('\\')
+        }
+        b.push_byte(ch)
+    }
+    b.to_str() ?? name.clone()
+}
+
+/// Returns the unescaped first label (instance name) from a service fullname.
+pub fn instance_name_unescaped(fullname: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(fullname.len())
+    let len = fullname.len()
+    let i: u64 = 0
+    while i < len {
+        let ch = fullname.byte(i)
+        if ch == '\\' {
+            if i + 1 < len {
+                let nxt = fullname.byte(i + 1)
+                if nxt == '.' || nxt == '\\' {
+                    b.push_byte(nxt)
+                    i += 2
+                    continue
+                }
+            }
+            b.push_byte(ch)
+            i += 1
+        } else if ch == '.' {
+            break
+        } else {
+            b.push_byte(ch)
+            i += 1
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Splits a domain into `(primary_ty_domain, Option<full_sub_domain>)`.
+pub fn split_sub_domain(domain: str) -> (str, Option<str>) {
+    let split = try { std.text.rsplit_once(domain, "._sub.")? }
+    if split is .Ok(pair) {
+        (pair.after, .Some(domain.clone()))
+    } else {
+        (domain.clone(), .None)
+    }
+}
+
+/// Removes a duplicated `.local.` suffix at the end of `hostname`.
+pub fn normalize_hostname(hostname: str) -> str {
+    if hostname.ends_with(".local.local.") {
+        hostname[0..hostname.len() - 6].clone()
+    } else {
+        hostname.clone()
+    }
+}
+
+/// Represents a single property in a DNS TXT record (RFC 6763 §6).
+@derive(Eq)
+pub struct TxtProperty {
+    /// Original-case key name.
+    pub key: str
+    /// Optional raw byte value (`None` represents a boolean flag key).
+    pub val: Option<Vec<u8>>
+}
+
+pub fn TxtProperty.new(move key: str, move val: Option<Vec<u8>>) -> TxtProperty {
+    TxtProperty { key: move key, val: move val }
+}
+
+pub fn TxtProperty.from_str_pair(move key: str, val: str) -> TxtProperty {
+    let bytes = std.bytes.of_str(val)
+    TxtProperty { key: move key, val: .Some(move bytes) }
+}
+
+pub fn TxtProperty.flag(move key: str) -> TxtProperty {
+    TxtProperty { key: move key, val: .None }
+}
+
+pub fn TxtProperty.key(p: TxtProperty) -> view str {
+    p.key
+}
+
+pub fn TxtProperty.val(p: TxtProperty) -> Option<[u8]> {
+    if p.val is .Some(v) { .Some(v.view_of()) } else { .None }
+}
+
+/// Returns the property value as a UTF-8 string (or `""` if absent or non-UTF-8).
+pub fn TxtProperty.val_str(p: TxtProperty) -> str {
+    if p.val is .Some(v) {
+        std.text.from_utf8_slice(v) ?? ""
+    } else {
+        ""
+    }
+}
+
+impl std.Show for TxtProperty {
+    fn show(x: TxtProperty, mut out: str) {
+        out.push(x.key)
+        out.push("=")
+        out.push(x.val_str())
+    }
+}
+
+/// Ordered collection of case-insensitive unique TXT properties (RFC 6763 §6.4).
+@derive(Eq, Default)
+pub struct TxtProperties {
+    pub properties: Vec<TxtProperty> = []
+}
+
+pub fn TxtProperties.new() -> TxtProperties {
+    TxtProperties { properties: [] }
+}
+
+/// Constructs `TxtProperties` from a list of `(key, value)` string pairs,
+/// preserving insertion order and keeping only the first occurrence of each
+/// case-insensitive key per RFC 6763 §6.4.
+pub fn TxtProperties.from_pairs(pairs: [(str, str)]) -> TxtProperties {
+    let props: Vec<TxtProperty> = []
+    let seen: Set<str> = Set.new()
+    for pair in pairs {
+        let key_lower = std.text.lower(pair.0)
+        if seen.insert(move key_lower) {
+            props.push(TxtProperty.from_str_pair(pair.0.clone(), pair.1))
+        }
+    }
+    TxtProperties { properties: move props }
+}
+
+/// Constructs `TxtProperties` from a `Map<str, str>`.
+pub fn TxtProperties.from_map(m: Map<str, str>) -> TxtProperties {
+    let props: Vec<TxtProperty> = []
+    let seen: Set<str> = Set.new()
+    m.for_each { k, v =>
+        let key_lower = std.text.lower(k)
+        if seen.insert(move key_lower) {
+            props.push(TxtProperty.from_str_pair(k.clone(), v))
+        }
+    }
+    TxtProperties { properties: move props }
+}
+
+/// Constructs `TxtProperties` from a `Vec<TxtProperty>`, keeping first occurrence per key.
+pub fn TxtProperties.from_vec(move items: Vec<TxtProperty>) -> TxtProperties {
+    let props: Vec<TxtProperty> = []
+    let seen: Set<str> = Set.new()
+    for p in move items {
+        let key_lower = std.text.lower(p.key)
+        if seen.insert(move key_lower) {
+            props.push(move p)
+        }
+    }
+    TxtProperties { properties: move props }
+}
+
+/// Decodes raw DNS TXT RDATA bytes into `TxtProperties`.
+pub fn TxtProperties.from_bytes(txt: [u8]) -> TxtProperties {
+    TxtProperties { properties: decode_txt_unique(txt) }
+}
+
+pub fn TxtProperties.len(p: TxtProperties) -> u64 {
+    p.properties.len()
+}
+
+pub fn TxtProperties.is_empty(p: TxtProperties) -> bool {
+    p.properties.is_empty()
+}
+
+pub fn TxtProperties.items_view(p: TxtProperties) -> [TxtProperty] {
+    p.properties.view_of()
+}
+
+/// Case-insensitive lookup returning a borrowed view of the property.
+pub fn TxtProperties.get_view(p: TxtProperties, key: str) -> Option<view TxtProperty> {
+    let target = std.text.lower(key)
+    for i in 0..p.properties.len() {
+        if std.text.lower(p.properties[i].key) == target {
+            return p.properties.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Case-insensitive lookup returning an owned copy of the property.
+pub fn TxtProperties.get(p: TxtProperties, key: str) -> Option<TxtProperty> {
+    let target = std.text.lower(key)
+    for prop in p.properties {
+        if std.text.lower(prop.key) == target {
+            return .Some(prop.clone())
+        }
+    }
+    .None
+}
+
+/// Returns `Some(val_opt)` if key exists, or `None` if key is absent.
+pub fn TxtProperties.get_property_val(p: TxtProperties, key: str) -> Option<Option<Vec<u8>>> {
+    let .Some(prop) = p.get(key) else { return .None }
+    .Some(move prop.val)
+}
+
+/// Returns `Some(val_str)` if key exists (`""` if boolean flag or invalid UTF-8), else `None`.
+pub fn TxtProperties.get_property_val_str(p: TxtProperties, key: str) -> Option<str> {
+    let .Some(prop) = p.get(key) else { return .None }
+    .Some(prop.val_str())
+}
+
+/// Converts properties into a `Map<str, str>`, skipping values with invalid UTF-8.
+pub fn TxtProperties.into_property_map_str(move p: TxtProperties) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for prop in move p.properties {
+        match move prop.val {
+            .None => out.insert(move prop.key, "")
+            .Some(v) => {
+                let decoded = try { std.text.from_utf8(v)? }
+                if decoded is .Ok(s) {
+                    out.insert(move prop.key, move s)
+                }
+            }
+        }
+    }
+    out
+}
+
+impl std.Show for TxtProperties {
+    fn show(x: TxtProperties, mut out: str) {
+        out.push("(")
+        for i in 0..x.properties.len() {
+            if i > 0 { out.push(", ") }
+            std.Show.show(x.properties[i], mut out)
+        }
+        out.push(")")
+    }
+}
+
+/// Encodes TXT properties into RFC 6763 length-prefixed wire format.
+pub fn encode_txt(properties: [TxtProperty]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for prop in properties {
+        let entry: Vec<u8> = []
+        entry.push_str(prop.key)
+        if prop.val is .Some(v) {
+            entry.push_byte('=')
+            entry.push_bytes(v)
+        }
+        if entry.len() > 255 {
+            entry.truncate(255)
+        }
+        bytes.push_byte(entry.len().to_u8())
+        bytes.push_bytes(entry)
+    }
+    if bytes.is_empty() {
+        bytes.push_byte(0)
+    }
+    bytes
+}
+
+/// Decodes RFC 6763 wire TXT RDATA into all valid key/value properties.
+pub fn decode_txt(txt: [u8]) -> Vec<TxtProperty> {
+    let properties: Vec<TxtProperty> = []
+    let offset: u64 = 0
+    while offset < txt.len() {
+        let length: u64 = txt[offset].to_u64()
+        if length == 0 {
+            break
+        }
+        offset += 1
+        let offset_end = offset + length
+        if offset_end > txt.len() {
+            break
+        }
+        let kv = txt[offset..offset_end]
+        let eq_pos: Option<u64> = .None
+        for i in 0..kv.len() {
+            if kv[i] == '=' {
+                eq_pos = .Some(i)
+                break
+            }
+        }
+        let k_slice = if eq_pos is .Some(idx) { kv[0..idx] } else { kv }
+        let k_res = try { std.text.from_utf8_slice(k_slice)? }
+        if k_res is .Ok(k_str) {
+            let v_opt: Option<Vec<u8>> = if eq_pos is .Some(idx) {
+                let v: Vec<u8> = []
+                v.push_bytes(kv[idx + 1..kv.len()])
+                .Some(move v)
+            } else {
+                .None
+            }
+            properties.push(TxtProperty { key: move k_str, val: move v_opt })
+        }
+        offset = offset_end
+    }
+    properties
+}
+
+/// Decodes TXT RDATA and deduplicates case-insensitive keys, keeping the first occurrence.
+pub fn decode_txt_unique(txt: [u8]) -> Vec<TxtProperty> {
+    let raw = decode_txt(txt)
+    let out: Vec<TxtProperty> = []
+    let seen: Set<str> = Set.new()
+    for prop in move raw {
+        let key_lower = std.text.lower(prop.key)
+        if seen.insert(move key_lower) {
+            out.push(move prop)
+        }
+    }
+    out
+}
+
+/// Per-interface registration status of a local `ServiceInfo`.
+@derive(Copy, Eq, Show)
+pub enum ServiceStatus {
+    Probing
+    Announced
+    Unknown
+}
+
+/// Complete info about a Service Instance to publish via `ServiceDaemon.register`.
+pub struct ServiceInfo {
+    pub ty_domain: str
+    pub sub_domain: Option<str>
+    pub fullname: str
+    pub server: str
+    pub addresses: Set<IpAddr>
+    pub port: u16
+    pub host_ttl: u32 = DNS_HOST_TTL
+    pub other_ttl: u32 = DNS_OTHER_TTL
+    pub priority: u16 = 0
+    pub weight: u16 = 0
+    pub txt_properties: TxtProperties
+    pub addr_auto: bool = false
+    pub status: Map<u32, ServiceStatus> = Map.new()
+    pub requires_probe: bool = true
+    pub supported_intfs: Vec<IfKind> = [.All]
+    pub is_link_local_only: bool = false
+}
+
+priv fn validate_txt_properties(props: TxtProperties) fails { Error } {
+    for prop in props.properties {
+        let key = prop.key
+        if !std.text.is_ascii(key) {
+            fail .Msg("TXT property key $key is not ASCII")
+        }
+        if key.contains("=") {
+            fail .Msg("TXT property key $key contains '='")
+        }
+        let val_extra: u64 = if prop.val is .Some(v) { v.len() + 1 } else { 0 }
+        let prop_len = key.len() + val_extra
+        if prop_len > 255 {
+            fail .Msg("TXT property '$key' has length $prop_len bytes, exceeding the 255-byte limit")
+        }
+    }
+}
+
+priv fn check_ttl(ttl: u32) fails { Error } {
+    if ttl < SERVICE_MIN_TTL {
+        fail .Msg("ttl $ttl is too small, must be at least $SERVICE_MIN_TTL")
+    }
+    if ttl > SERVICE_MAX_TTL {
+        fail .Msg("ttl $ttl is too big, must be at most $SERVICE_MAX_TTL")
+    }
+}
+
+/// Creates a new `ServiceInfo` from an IP address string (empty or comma-separated)
+/// and `TxtProperties`.
+pub fn ServiceInfo.new(
+    ty_domain: str,
+    my_name: str,
+    host_name: str,
+    ip_spec: str,
+    port: u16,
+    move properties: TxtProperties,
+) -> ServiceInfo fails { Error } {
+    let addresses = parse_ip_addrs(ip_spec)?
+    ServiceInfo.with_addrs(ty_domain, my_name, host_name, move addresses, port, move properties)?
+}
+
+/// Creates a new `ServiceInfo` with an explicit set of `IpAddr`s and `TxtProperties`.
+pub fn ServiceInfo.with_addrs(
+    ty_domain_in: str,
+    my_name: str,
+    host_name: str,
+    move addresses: Set<IpAddr>,
+    port: u16,
+    move properties: TxtProperties,
+) -> ServiceInfo fails { Error } {
+    let (ty_domain, sub_domain) = split_sub_domain(ty_domain_in)
+    let escaped_name = escape_instance_name(my_name)
+    let fullname = "$escaped_name.$ty_domain"
+    let server = normalize_hostname(host_name)
+    validate_txt_properties(properties)?
+    ServiceInfo {
+        ty_domain: move ty_domain,
+        sub_domain: move sub_domain,
+        fullname: move fullname,
+        server: move server,
+        addresses: move addresses,
+        port,
+        txt_properties: move properties,
+    }
+}
+
+pub fn ServiceInfo.enable_addr_auto(move info: ServiceInfo) -> ServiceInfo {
+    let s = move info
+    s.addr_auto = true
+    s
+}
+
+pub fn ServiceInfo.is_addr_auto(info: ServiceInfo) -> bool {
+    info.addr_auto
+}
+
+pub fn ServiceInfo.set_requires_probe(mut info: ServiceInfo, enable: bool) {
+    info.requires_probe = enable
+}
+
+pub fn ServiceInfo.requires_probe(info: ServiceInfo) -> bool {
+    info.requires_probe
+}
+
+pub fn ServiceInfo.set_link_local_only(mut info: ServiceInfo, is_link_local_only: bool) {
+    info.is_link_local_only = is_link_local_only
+}
+
+pub fn ServiceInfo.set_interfaces(mut info: ServiceInfo, move intfs: Vec<IfKind>) {
+    info.supported_intfs = move intfs
+}
+
+pub fn ServiceInfo.get_type(info: ServiceInfo) -> view str {
+    info.ty_domain
+}
+
+pub fn ServiceInfo.get_subtype(info: ServiceInfo) -> Option<view str> {
+    if info.sub_domain is .Some(s) { .Some(s) } else { .None }
+}
+
+pub fn ServiceInfo.matches_type_or_subtype(info: ServiceInfo, name: str) -> bool {
+    if name == info.ty_domain {
+        return true
+    }
+    if info.sub_domain is .Some(sub) {
+        return sub == name
+    }
+    false
+}
+
+pub fn ServiceInfo.get_fullname(info: ServiceInfo) -> view str {
+    info.fullname
+}
+
+pub fn ServiceInfo.get_properties(info: ServiceInfo) -> view TxtProperties {
+    info.txt_properties
+}
+
+pub fn ServiceInfo.get_property(info: ServiceInfo, key: str) -> Option<TxtProperty> {
+    info.txt_properties.get(key)
+}
+
+pub fn ServiceInfo.get_property_val(info: ServiceInfo, key: str) -> Option<Option<Vec<u8>>> {
+    info.txt_properties.get_property_val(key)
+}
+
+pub fn ServiceInfo.get_property_val_str(info: ServiceInfo, key: str) -> Option<str> {
+    info.txt_properties.get_property_val_str(key)
+}
+
+pub fn ServiceInfo.get_hostname(info: ServiceInfo) -> view str {
+    info.server
+}
+
+pub fn ServiceInfo.get_port(info: ServiceInfo) -> u16 {
+    info.port
+}
+
+pub fn ServiceInfo.get_addresses(info: ServiceInfo) -> view Set<IpAddr> {
+    info.addresses
+}
+
+pub fn ServiceInfo.get_addresses_v4(info: ServiceInfo) -> Set<std.sys.Ipv4Addr> {
+    let out: Set<std.sys.Ipv4Addr> = Set.new()
+    for ip in info.addresses.items_view() {
+        if ip is .V4(v4) {
+            let _ = out.insert(v4)
+        }
+    }
+    out
+}
+
+pub fn ServiceInfo.get_host_ttl(info: ServiceInfo) -> u32 {
+    info.host_ttl
+}
+
+pub fn ServiceInfo.get_other_ttl(info: ServiceInfo) -> u32 {
+    info.other_ttl
+}
+
+pub fn ServiceInfo.get_priority(info: ServiceInfo) -> u16 {
+    info.priority
+}
+
+pub fn ServiceInfo.get_weight(info: ServiceInfo) -> u16 {
+    info.weight
+}
+
+pub fn ServiceInfo.set_host_ttl(mut info: ServiceInfo, ttl: u32) fails { Error } {
+    check_ttl(ttl)?
+    info.host_ttl = ttl
+}
+
+pub fn ServiceInfo.set_other_ttl(mut info: ServiceInfo, ttl: u32) fails { Error } {
+    check_ttl(ttl)?
+    info.other_ttl = ttl
+}
+
+pub fn ServiceInfo.set_status(mut info: ServiceInfo, if_index: u32, status: ServiceStatus) {
+    info.status.insert(if_index, status)
+}
+
+pub fn ServiceInfo.get_status(info: ServiceInfo, if_index: u32) -> ServiceStatus {
+    info.status.get_cloned(if_index) ?? .Unknown
+}
+
+pub fn ServiceInfo.generate_txt(info: ServiceInfo) -> Vec<u8> {
+    encode_txt(info.txt_properties.properties)
+}
+
+pub fn ServiceInfo.is_address_supported(info: ServiceInfo, intf: NetInterface) -> bool {
+    let intf_ok = for kind in info.supported_intfs {
+        if kind.matches(intf) { break true }
+    } else {
+        false
+    }
+    if !intf_ok {
+        return false
+    }
+    if !info.is_link_local_only {
+        return true
+    }
+    intf.ip().is_link_local()
+}
+
+pub fn ServiceInfo.insert_ipaddr(mut info: ServiceInfo, intf: NetInterface) -> bool {
+    if info.is_address_supported(intf) {
+        let _ = info.addresses.insert(intf.ip())
+        true
+    } else {
+        false
+    }
+}
+
+pub fn ServiceInfo.remove_ipaddr(mut info: ServiceInfo, addr: IpAddr) {
+    let _ = info.addresses.remove(addr)
+}
+
+pub fn ServiceInfo.get_addrs_on_my_intf_v4(info: ServiceInfo, my_intf: MyIntf) -> Vec<IpAddr> {
+    let out: Vec<IpAddr> = []
+    for ip in info.addresses.items_view() {
+        if !ip.is_ipv4() { continue }
+        for ifa in my_intf.addrs.items_view() {
+            if valid_ip_on_intf(ip, ifa) {
+                out.push(ip)
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn ServiceInfo.get_addrs_on_my_intf_v6(info: ServiceInfo, my_intf: MyIntf) -> Vec<IpAddr> {
+    let out: Vec<IpAddr> = []
+    for ip in info.addresses.items_view() {
+        if !ip.is_ipv6() { continue }
+        for ifa in my_intf.addrs.items_view() {
+            if valid_ip_on_intf(ip, ifa) {
+                out.push(ip)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Consumes `ServiceInfo` and produces a `ResolvedService`.
+pub fn ServiceInfo.as_resolved_service(move info: ServiceInfo) -> ResolvedService {
+    let addresses: Set<ScopedIp> = Set.new()
+    for ip in info.addresses.items_view() {
+        let _ = addresses.insert(ScopedIp.from_ip(ip))
+    }
+    ResolvedService {
+        ty_domain: move info.ty_domain,
+        sub_ty_domain: move info.sub_domain,
+        fullname: move info.fullname,
+        host: move info.server,
+        port: info.port,
+        addresses: move addresses,
+        txt_properties: move info.txt_properties,
+        live_subtypes: Set.new(),
+    }
+}
+
+/// Represents a resolved service from a querier's point of view.
+@derive(Eq)
+pub struct ResolvedService {
+    /// The browsed name (service type or subtype).
+    pub ty_domain: str
+    /// Set only when browsing a subtype.
+    pub sub_ty_domain: Option<str>
+    /// Escaped service instance fullname.
+    pub fullname: str
+    /// Target host name.
+    pub host: str
+    /// Service port.
+    pub port: u16
+    /// Resolved IPv4/IPv6 addresses with interface scope.
+    pub addresses: Set<ScopedIp>
+    /// Decoded TXT record properties.
+    pub txt_properties: TxtProperties
+    /// Live subtypes currently cached for this instance (when `BrowseOptions.live_subtypes` is true).
+    pub live_subtypes: Set<str>
+}
+
+pub fn ResolvedService.is_valid(s: ResolvedService) -> bool {
+    !s.ty_domain.is_empty() && !s.fullname.is_empty() && !s.host.is_empty() && !s.addresses.is_empty()
+}
+
+pub fn ResolvedService.get_subtype(s: ResolvedService) -> Option<view str> {
+    if s.sub_ty_domain is .Some(sub) { .Some(sub) } else { .None }
+}
+
+pub fn ResolvedService.get_primary_type(s: ResolvedService) -> str {
+    split_sub_domain(s.ty_domain).0
+}
+
+pub fn ResolvedService.get_fullname(s: ResolvedService) -> view str {
+    s.fullname
+}
+
+pub fn ResolvedService.get_hostname(s: ResolvedService) -> view str {
+    s.host
+}
+
+pub fn ResolvedService.get_port(s: ResolvedService) -> u16 {
+    s.port
+}
+
+pub fn ResolvedService.get_addresses(s: ResolvedService) -> view Set<ScopedIp> {
+    s.addresses
+}
+
+pub fn ResolvedService.get_addresses_v4(s: ResolvedService) -> Set<std.sys.Ipv4Addr> {
+    let out: Set<std.sys.Ipv4Addr> = Set.new()
+    for ip in s.addresses.items_view() {
+        if ip is .V4(v4) {
+            let _ = out.insert(v4.addr)
+        }
+    }
+    out
+}
+
+pub fn ResolvedService.get_properties(s: ResolvedService) -> view TxtProperties {
+    s.txt_properties
+}
+
+pub fn ResolvedService.get_property(s: ResolvedService, key: str) -> Option<TxtProperty> {
+    s.txt_properties.get(key)
+}
+
+pub fn ResolvedService.get_property_val(s: ResolvedService, key: str) -> Option<Option<Vec<u8>>> {
+    s.txt_properties.get_property_val(key)
+}
+
+pub fn ResolvedService.get_property_val_str(s: ResolvedService, key: str) -> Option<str> {
+    s.txt_properties.get_property_val_str(key)
+}
+
+/// Active RFC 6762 §8.1 probe state for a single DNS name.
+pub struct Probe {
+    /// All records being probed for this name, kept sorted by (class, rrtype).
+    pub records: Vec<DnsRecord>
+    /// Original fullnames of services waiting on this probe.
+    pub waiting_services: Set<str>
+    /// Time (ns) of the first probe query.
+    pub start_time_ns: u64
+    /// Time (ns) to send the next probe query.
+    pub next_send_ns: u64
+}
+
+pub fn Probe.new(start_time_ns: u64) -> Probe {
+    Probe {
+        records: [],
+        waiting_services: Set.new(),
+        start_time_ns,
+        next_send_ns: start_time_ns,
+    }
+}
+
+/// Inserts a record into the probe in lexicographical `(class, rrtype)` order (RFC 6762 §8.2.1).
+pub fn Probe.insert_record(mut p: Probe, move record: DnsRecord) {
+    p.records.push(move record)
+    p.records.sort_by { a, b =>
+        let ac = a.get_class()
+        let bc = b.get_class()
+        if ac < bc {
+            .Less
+        } else if ac > bc {
+            .Greater
+        } else {
+            let at = a.get_type().to_u16()
+            let bt = b.get_type().to_u16()
+            if at < bt { .Less } else if at > bt { .Greater } else { .Equal }
+        }
+    }
+}
+
+/// Performs RFC 6762 §8.2 simultaneous probe tiebreaking against `msg`.
+/// If we lose, postpones the probe by 1 second and returns `Some(retry_ns)`.
+pub fn Probe.tiebreaking(mut p: Probe, msg: DnsIncoming, probe_name: str, now_ns: u64) -> Option<u64> {
+    if p.start_time_ns >= now_ns {
+        return .None
+    }
+    let incoming: Vec<DnsRecord> = []
+    for r in msg.authorities {
+        if r.get_name() == probe_name {
+            incoming.push(r.clone())
+        }
+    }
+    let min_len = if p.records.len() < incoming.len() { p.records.len() } else { incoming.len() }
+    let cmp_result: Ordering = .Equal
+    for i in 0..min_len {
+        let ord = p.records[i].compare(incoming[i])
+        if ord != .Equal {
+            cmp_result = ord
+            break
+        }
+    }
+    if cmp_result == .Equal {
+        if p.records.len() < incoming.len() {
+            cmp_result = .Less
+        } else if p.records.len() > incoming.len() {
+            cmp_result = .Greater
+        }
+    }
+    if cmp_result == .Less {
+        p.start_time_ns = sat_add_u64(now_ns, NS_PER_SEC)
+        p.next_send_ns = p.start_time_ns
+        .Some(p.next_send_ns)
+    } else {
+        .None
+    }
+}
+
+pub fn Probe.update_next_send(mut p: Probe, now_ns: u64) {
+    p.next_send_ns = sat_add_u64(now_ns, 250 * NS_PER_MS)
+}
+
+/// Returns true once the 3 probes (0ms, 250ms, 500ms) + 250ms wait (750ms total) have elapsed.
+pub fn Probe.expired(p: Probe, now_ns: u64) -> bool {
+    now_ns >= sat_add_u64(p.start_time_ns, 750 * NS_PER_MS)
+}
+
+/// Builds the RFC 6762 §6 rate-limit / announced-record identity key:
+/// lowercase name + type + rdata (excluding TTL and cache-flush).
+pub fn rate_limit_key(record: DnsRecord) -> str {
+    let lower_name = std.text.lower(record.get_name().to_owned())
+    let ty_str = std.text.show(record.get_type())
+    let rdata = record.rdata_print()
+    "$lower_name-$ty_str-$rdata"
+}
+
+/// Per-interface registry of probing, active, renamed, rate-limited, and announced records.
+pub struct DnsRegistry {
+    pub probing: Map<str, Probe> = Map.new()
+    pub active: Map<str, Vec<DnsRecord>> = Map.new()
+    pub new_timers: Vec<u64> = []
+    pub name_changes: Map<str, str> = Map.new()
+    pub last_multicast_v4: Map<str, u64> = Map.new()
+    pub last_multicast_v6: Map<str, u64> = Map.new()
+    pub announced_v4: Map<str, Vec<DnsRecord>> = Map.new()
+    pub announced_v6: Map<str, Vec<DnsRecord>> = Map.new()
+}
+
+pub fn DnsRegistry.new() -> DnsRegistry {
+    DnsRegistry {}
+}
+
+/// Remembers `records` as announced for `service` on IPv4 (`is_ipv4`) or IPv6.
+pub fn DnsRegistry.record_announced(
+    mut reg: DnsRegistry,
+    service: str,
+    is_ipv4: bool,
+    records: [DnsRecord],
+) {
+    let svc_key = std.text.lower(service)
+    let flushed: Set<(str, u16)> = Set.new()
+    for r in records {
+        if r.get_cache_flush() {
+            let _ = flushed.insert((std.text.lower(r.get_name().to_owned()), r.get_type().to_u16()))
+        }
+    }
+
+    let existing: Vec<DnsRecord> = if is_ipv4 {
+        reg.announced_v4.remove(svc_key) ?? []
+    } else {
+        reg.announced_v6.remove(svc_key) ?? []
+    }
+
+    existing.retain { r =>
+        !flushed.contains((std.text.lower(r.get_name().to_owned()), r.get_type().to_u16()))
+    }
+
+    for r in records {
+        let key = rate_limit_key(r)
+        let dup = for known in existing {
+            if rate_limit_key(known) == key { break true }
+        } else {
+            false
+        }
+        if !dup {
+            existing.push(r.clone())
+        }
+    }
+
+    let targets: Set<str> = Set.new()
+    for r in existing {
+        if r.srv_host() is .Some(h) {
+            let _ = targets.insert(std.text.lower(h.to_owned()))
+        }
+    }
+    existing.retain { r =>
+        let ty = r.get_type()
+        if ty == .A || ty == .AAAA {
+            targets.contains(std.text.lower(r.get_name().to_owned()))
+        } else {
+            true
+        }
+    }
+
+    if is_ipv4 {
+        reg.announced_v4.insert(move svc_key, move existing)
+    } else {
+        reg.announced_v6.insert(move svc_key, move existing)
+    }
+}
+
+pub fn DnsRegistry.announced(reg: DnsRegistry, service: str, is_ipv4: bool) -> Vec<DnsRecord> {
+    let svc_key = std.text.lower(service)
+    if is_ipv4 {
+        reg.announced_v4.get_cloned(svc_key) ?? []
+    } else {
+        reg.announced_v6.get_cloned(svc_key) ?? []
+    }
+}
+
+pub fn DnsRegistry.is_hostname_announced_by_others(
+    reg: DnsRegistry,
+    service: str,
+    hostname: str,
+    is_ipv4: bool,
+) -> bool {
+    let svc_lower = std.text.lower(service)
+    let found = false
+    if is_ipv4 {
+        reg.announced_v4.for_each { name, recs =>
+            if name != svc_lower {
+                for r in recs {
+                    let ty = r.get_type()
+                    if (ty == .A || ty == .AAAA) && std.text.eq_ignore_ascii_case(r.get_name().to_owned(), hostname) {
+                        found = true
+                    }
+                }
+            }
+        }
+    } else {
+        reg.announced_v6.for_each { name, recs =>
+            if name != svc_lower {
+                for r in recs {
+                    let ty = r.get_type()
+                    if (ty == .A || ty == .AAAA) && std.text.eq_ignore_ascii_case(r.get_name().to_owned(), hostname) {
+                        found = true
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+pub fn DnsRegistry.forget_announced_service(mut reg: DnsRegistry, service: str) {
+    let svc_lower = std.text.lower(service)
+    let _ = reg.announced_v4.remove(svc_lower)
+    let _ = reg.announced_v6.remove(svc_lower)
+}
+
+priv fn filter_announced_name(mut recs: Vec<DnsRecord>, name: str) {
+    recs.retain { r =>
+        let name_match = std.text.eq_ignore_ascii_case(r.get_name().to_owned(), name)
+        let ptr_match = if r.ptr_alias() is .Some(a) {
+            std.text.eq_ignore_ascii_case(a.to_owned(), name)
+        } else {
+            false
+        }
+        !name_match && !ptr_match
+    }
+}
+
+pub fn DnsRegistry.forget_announced_name(mut reg: DnsRegistry, name: str) {
+    reg.announced_v4.for_each_mut { _, mut recs => filter_announced_name(mut recs, name) }
+    reg.announced_v6.for_each_mut { _, mut recs => filter_announced_name(mut recs, name) }
+}
+
+priv fn keep_after_rate_limit(
+    mut last_multicast: Map<str, u64>,
+    record: DnsRecord,
+    now_ns: u64,
+    window_ns: u64,
+) -> bool {
+    let key = rate_limit_key(record)
+    if last_multicast.get_view(key) is .Some(last_ns) {
+        if sat_sub_u64(now_ns, last_ns) < window_ns {
+            return false
+        }
+    }
+    last_multicast.insert(move key, now_ns)
+    true
+}
+
+/// Enforces the RFC 6762 §6 per-record, per-interface, per-family multicast rate limit.
+pub fn DnsRegistry.apply_multicast_rate_limit(
+    mut reg: DnsRegistry,
+    mut out: DnsOutgoing,
+    now_ns: u64,
+    is_ipv4: bool,
+    window_ns: u64,
+) {
+    let prune_window_ns = MULTICAST_RATE_LIMIT_MILLIS * NS_PER_MS
+    let table = if is_ipv4 {
+        std.mem.replace(mut reg.last_multicast_v4, Map.new())
+    } else {
+        std.mem.replace(mut reg.last_multicast_v6, Map.new())
+    }
+
+    table.retain { _, last_ns => sat_sub_u64(now_ns, last_ns) < prune_window_ns }
+
+    let old_answers = std.mem.replace(mut out.answers, [])
+    let kept_answers: Vec<DnsRecord> = []
+    for r in move old_answers {
+        if keep_after_rate_limit(mut table, r, now_ns, window_ns) {
+            kept_answers.push(move r)
+        }
+    }
+    out.answers = move kept_answers
+
+    if !out.answers.is_empty() {
+        let old_addis = std.mem.replace(mut out.additionals, [])
+        let kept_addis: Vec<DnsRecord> = []
+        for r in move old_addis {
+            if keep_after_rate_limit(mut table, r, now_ns, window_ns) {
+                kept_addis.push(move r)
+            }
+        }
+        out.additionals = move kept_addis
+    }
+
+    if is_ipv4 {
+        reg.last_multicast_v4 = move table
+    } else {
+        reg.last_multicast_v6 = move table
+    }
+}
+
+/// Returns the renamed name if a name conflict renamed `name`, otherwise `name`.
+pub fn DnsRegistry.resolve_name(reg: DnsRegistry, name: str) -> str {
+    reg.name_changes.get_cloned(name) ?? name.clone()
+}
+
+pub fn DnsRegistry.is_address_probing(reg: DnsRegistry, name: str, addr: IpAddr) -> bool {
+    let .Some(probe) = reg.probing.get_view(name) else { return false }
+    for r in probe.records {
+        if r.address_ip() is .Some(ip) && ip == addr {
+            return true
+        }
+    }
+    false
+}
+
+pub fn DnsRegistry.is_type_probing(reg: DnsRegistry, name: str, ty: RRType) -> bool {
+    let .Some(probe) = reg.probing.get_view(name) else { return false }
+    for r in probe.records {
+        if r.get_type() == ty {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks if `answer` has already completed probing; if not, registers it in `probing`.
+pub fn DnsRegistry.is_probing_done(
+    mut reg: DnsRegistry,
+    answer: DnsRecord,
+    service_name: str,
+    start_time_ns: u64,
+) -> bool {
+    let ans_name = answer.get_name().to_owned()
+    if reg.active.get_view(ans_name) is .Some(active_recs) {
+        for r in active_recs.view_of() {
+            if answer.matches(r) {
+                return true
+            }
+        }
+    }
+
+    let probe = reg.probing.remove(ans_name) ?? Probe.new(start_time_ns)
+    reg.new_timers.push(probe.next_send_ns)
+
+    let exists = for r in probe.records {
+        if answer.matches(r) { break true }
+    } else {
+        false
+    }
+    if !exists {
+        probe.insert_record(answer.clone())
+    }
+    let _ = probe.waiting_services.insert(service_name.clone())
+    reg.probing.insert(move ans_name, move probe)
+    false
+}
+
+/// Updates any SRV records referencing `original` host to `new_name` and restarts their probes.
+/// Returns true if a probe was (re)started at `probe_time_ns`.
+pub fn DnsRegistry.update_hostname(
+    mut reg: DnsRegistry,
+    original: str,
+    new_name: str,
+    probe_time_ns: u64,
+) -> bool {
+    let found_records: Vec<DnsRecord> = []
+    let new_timer_added = false
+
+    reg.probing.for_each_mut { _, mut probe =>
+        let old_recs = std.mem.replace(mut probe.records, [])
+        let keep: Vec<DnsRecord> = []
+        for r in move old_recs {
+            if r.get_type() == .SRV {
+                if r.srv_host() is .Some(h) && h == original {
+                    let updated = r.clone()
+                    updated.set_srv_host(new_name.clone())
+                    found_records.push(move updated)
+                    continue
+                }
+            }
+            keep.push(move r)
+        }
+        probe.records = move keep
+    }
+
+    reg.active.for_each_mut { _, mut recs =>
+        let old_recs = std.mem.replace(mut recs, [])
+        let keep: Vec<DnsRecord> = []
+        for r in move old_recs {
+            if r.get_type() == .SRV {
+                if r.srv_host() is .Some(h) && h == original {
+                    let updated = r.clone()
+                    updated.set_srv_host(new_name.clone())
+                    found_records.push(move updated)
+                    continue
+                }
+            }
+            keep.push(move r)
+        }
+        recs = move keep
+    }
+
+    for rec in move found_records {
+        let rec_name = rec.get_name().to_owned()
+        let probe = if reg.probing.remove(rec_name) is .Some(p) {
+            p.start_time_ns = probe_time_ns
+            p.next_send_ns = probe_time_ns
+            new_timer_added = true
+            p
+        } else {
+            new_timer_added = true
+            Probe.new(probe_time_ns)
+        }
+        probe.insert_record(move rec)
+        reg.probing.insert(move rec_name, move probe)
+    }
+
+    new_timer_added
+}
+
+/// Answers a queried service type or subtype with PTR and recommended additional
+/// SRV, TXT, and A/AAAA records per RFC 6763 §12.1.
+pub fn DnsOutgoing.add_answer_with_additionals(
+    mut out: DnsOutgoing,
+    msg: DnsIncoming,
+    queried_name: str,
+    service: ServiceInfo,
+    intf: MyIntf,
+    dns_registry: DnsRegistry,
+    is_ipv4: bool,
+    now_ns: u64,
+) {
+    let intf_addrs = if is_ipv4 {
+        service.get_addrs_on_my_intf_v4(intf)
+    } else {
+        service.get_addrs_on_my_intf_v6(intf)
+    }
+    if intf_addrs.is_empty() {
+        return
+    }
+
+    let service_fullname = dns_registry.resolve_name(service.fullname)
+    let hostname = dns_registry.resolve_name(service.server)
+
+    if dns_registry.is_type_probing(service_fullname, .SRV)
+        || dns_registry.is_type_probing(service_fullname, .TXT)
+    {
+        return
+    }
+
+    let ptr = DnsRecord.new_pointer(
+        queried_name.clone(),
+        .PTR,
+        CLASS_IN,
+        service.other_ttl,
+        service_fullname.clone(),
+        now_ns,
+    )
+
+    for ans in out.answers {
+        if ans.matches(ptr) {
+            return
+        }
+    }
+
+    let instance_answered = for ans in out.answers {
+        if ans.ptr_alias() is .Some(a) && a == service_fullname { break true }
+    } else {
+        false
+    }
+
+    if !out.add_answer(msg, move ptr) {
+        return
+    }
+    if instance_answered {
+        return
+    }
+
+    if service.sub_domain is .Some(subtype) {
+        let subtype_requested = for q in msg.questions {
+            let qt = q.entry.ty
+            if q.entry.name == subtype && (qt == .PTR || qt == .ANY) && q.is_class_in_or_any() {
+                break true
+            }
+        } else {
+            false
+        }
+        if !subtype_requested {
+            let sub_ptr = DnsRecord.new_pointer(
+                subtype.clone(),
+                .PTR,
+                CLASS_IN,
+                service.other_ttl,
+                service_fullname.clone(),
+                now_ns,
+            )
+            if !sub_ptr.suppressed_by_answers(msg.answers) {
+                out.add_additional_answer(move sub_ptr)
+            }
+        }
+    }
+
+    out.add_additional_answer(DnsRecord.new_srv(
+        service_fullname.clone(),
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        service.host_ttl,
+        service.priority,
+        service.weight,
+        service.port,
+        hostname.clone(),
+        now_ns,
+    ))
+
+    out.add_additional_answer(DnsRecord.new_txt(
+        service_fullname.clone(),
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        service.other_ttl,
+        service.generate_txt(),
+        now_ns,
+    ))
+
+    let intf_id = intf.interface_id()
+    for addr in intf_addrs {
+        if !dns_registry.is_address_probing(hostname, addr) {
+            out.add_additional_answer(DnsRecord.new_address(
+                hostname.clone(),
+                ip_address_rr_type(addr),
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                service.host_ttl,
+                addr,
+                intf_id.clone(),
+                now_ns,
+            ))
+        }
+    }
+}

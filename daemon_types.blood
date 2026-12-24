@@ -1,0 +1,615 @@
+namespace mdns_sd
+
+/// Default max length of a service name excluding leading `_` (RFC 6763 §7.2).
+pub const SERVICE_NAME_LEN_MAX_DEFAULT: u8 = 15
+
+/// Hard cap on `set_service_name_len_max`.
+pub const SERVICE_NAME_LEN_MAX_LIMIT: u8 = 30
+
+/// Default interval in seconds for checking host IP address changes.
+pub const IP_CHECK_INTERVAL_IN_SECS_DEFAULT: u32 = 5
+
+/// Default verification timeout in milliseconds (10 seconds per RFC 6762 §10.4).
+pub const VERIFY_TIMEOUT_DEFAULT_MS: u64 = 10_000
+
+/// Smallest max packet size accepted by `set_max_packet_size`.
+pub const MIN_MAX_PACKET_SIZE: u64 = 512
+
+/// Standard mDNS UDP port (RFC 6762).
+pub const MDNS_PORT: u16 = 5353
+
+/// IPv4 mDNS multicast group (`224.0.0.251`).
+pub const GROUP_ADDR_V4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([224, 0, 0, 251])
+
+/// IPv6 mDNS multicast group (`ff02::fb`).
+pub const GROUP_ADDR_V6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([
+    0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFB,
+])
+
+/// Event channel capacity for `browse`, `browse_cache`, and `resolve_hostname`.
+pub const EVENT_CHANNEL_CAPACITY: u64 = 1000
+
+/// Fast-path follow-up resolve retry base delay (200 ms).
+pub const RESOLVE_RETRY_BASE_MILLIS: u64 = 200
+
+/// Max fast-path resolve retries before browse retransmission takes over.
+pub const RESOLVE_MAX_TRY: u16 = 4
+
+/// Delay before the second unsolicited announcement (RFC 6762 §8.3, strictly > 1000ms rate limit).
+pub const ANNOUNCE_SECOND_DELAY_MILLIS: u64 = MULTICAST_RATE_LIMIT_MILLIS + 100
+
+/// Upper bound (exclusive) of random jitter added to second announcement delay.
+pub const ANNOUNCE_SECOND_JITTER_MILLIS: u64 = 50
+
+/// Shared response random delay window (ms), shortened from RFC 6762 §6's 20-120 ms.
+pub const SHARED_RESPONSE_DELAY_MIN_MILLIS: u64 = 10
+pub const SHARED_RESPONSE_DELAY_MAX_MILLIS: u64 = 50
+
+/// Initial query random delay window (ms) per RFC 6762 §5.2.
+pub const INITIAL_QUERY_DELAY_MIN_MILLIS: u64 = 10
+pub const INITIAL_QUERY_DELAY_MAX_MILLIS: u64 = 50
+
+/// Minimum wall-vs-monotonic clock gap treated as host sleep (2 seconds).
+pub const SLEEP_DETECTION_THRESHOLD_NS: u64 = 2 * NS_PER_SEC
+
+/// Length of `"._tcp.local."` / `"._udp.local."`.
+priv const DOMAIN_LEN: u64 = 12
+
+/// Meta-query name for service type enumeration (RFC 6763 §9).
+pub const META_QUERY: str = "_services._dns-sd._udp.local."
+
+/// Response status code for `ServiceDaemon.unregister`.
+@derive(Copy, Eq, Show)
+pub enum UnregisterStatus {
+    /// Unregister succeeded.
+    OK
+    /// The service was not found in local registrations.
+    NotFound
+}
+
+/// The state of one IP version's multicast socket.
+@derive(Eq)
+pub struct SocketState {
+    pub bind_error: Option<str>
+}
+
+pub fn SocketState.is_bound(s: SocketState) -> bool {
+    s.bind_error is .None
+}
+
+pub fn SocketState.bind_error(s: SocketState) -> Option<view str> {
+    if s.bind_error is .Some(e) { .Some(e) } else { .None }
+}
+
+/// Multicast group membership of one IP version on an interface.
+@derive(Eq)
+pub struct Membership {
+    pub addrs: Vec<IpAddr>
+    pub join_error: Option<str>
+}
+
+pub fn Membership.is_joined(m: Membership) -> bool {
+    m.join_error is .None
+}
+
+pub fn Membership.join_error(m: Membership) -> Option<view str> {
+    if m.join_error is .Some(e) { .Some(e) } else { .None }
+}
+
+/// A network interface enabled in the daemon.
+@derive(Eq)
+pub struct EnabledIntf {
+    pub name: str
+    pub index: u32
+    pub ipv4: Option<Membership>
+    pub ipv6: Option<Membership>
+}
+
+/// Snapshot of a running daemon's sockets and enabled interfaces.
+@derive(Eq)
+pub struct RunningState {
+    pub ipv4_socket: SocketState
+    pub ipv6_socket: SocketState
+    pub enabled_intfs: Vec<EnabledIntf>
+}
+
+/// Status of the service daemon.
+@derive(Eq)
+pub enum DaemonStatus {
+    /// The daemon is running with at least one bound multicast socket.
+    Running(RunningState)
+    /// The daemon has shut down.
+    Shutdown
+}
+
+/// Options for `ServiceDaemon.browse_with`.
+@derive(Copy, Eq, Default)
+pub struct BrowseOptions {
+    pub live_subtypes: bool = false
+}
+
+pub fn BrowseOptions.new() -> BrowseOptions {
+    BrowseOptions { live_subtypes: false }
+}
+
+pub fn BrowseOptions.with_live_subtypes(opts: BrowseOptions, enable: bool) -> BrowseOptions {
+    BrowseOptions { live_subtypes: enable }
+}
+
+pub fn BrowseOptions.live_subtypes(opts: BrowseOptions) -> bool {
+    opts.live_subtypes
+}
+
+/// Events sent to clients browsing for a service type.
+@derive(Eq)
+pub enum ServiceEvent {
+    /// Started searching for a service type.
+    SearchStarted(str)
+    /// Found a service instance `(ty_domain, fullname)`.
+    ServiceFound { ty_domain: str, fullname: str }
+    /// Resolved full details of a service instance.
+    ServiceResolved(ResolvedService)
+    /// Service instance `(ty_domain, fullname)` was removed.
+    ServiceRemoved { ty_domain: str, fullname: str }
+    /// Stopped searching for a service type.
+    SearchStopped(str)
+}
+
+/// Events sent to clients resolving a hostname.
+@derive(Eq)
+pub enum HostnameResolutionEvent {
+    /// Started searching for the hostname.
+    SearchStarted(str)
+    /// One or more addresses found for the hostname.
+    AddressesFound { hostname: str, addresses: Set<ScopedIp> }
+    /// One or more addresses removed/expired for the hostname.
+    AddressesRemoved { hostname: str, addresses: Set<ScopedIp> }
+    /// Search timed out.
+    SearchTimeout(str)
+    /// Stopped searching for the hostname.
+    SearchStopped(str)
+}
+
+/// Details of a conflict-resolution rename per RFC 6762 §9.
+@derive(Eq)
+pub struct DnsNameChange {
+    pub original: str
+    pub new_name: str
+    pub rr_type: RRType
+    pub intf_name: str
+}
+
+/// Infrequent operational events emitted to `ServiceDaemon.monitor` subscribers.
+@derive(Eq)
+pub enum DaemonEvent {
+    /// Daemon sent an unsolicited announcement for `(fullname, detail)`.
+    Announce { fullname: str, detail: str }
+    /// Daemon encountered an error.
+    Error(Error)
+    /// Daemon detected a new local IP address.
+    IpAdd(IpAddr)
+    /// Daemon detected a removed local IP address.
+    IpDel(IpAddr)
+    /// Daemon resolved a name conflict by renaming a record.
+    NameChange(DnsNameChange)
+    /// Daemon sent a multicast response on an interface.
+    Respond(str)
+}
+
+/// Daemon counters snapshot (`metric_name -> count`).
+@derive(Eq)
+pub struct Metrics {
+    pub counters: Map<str, i64>
+}
+
+pub fn Metrics.new() -> Metrics {
+    Metrics { counters: Map.new() }
+}
+
+pub fn Metrics.get(m: Metrics, name: str) -> Option<i64> {
+    m.counters.get_cloned(name)
+}
+
+pub fn Metrics.len(m: Metrics) -> u64 {
+    m.counters.len()
+}
+
+/// Internal metric counter identifiers.
+@derive(Copy, Eq, Hash)
+pub enum Counter {
+    Register
+    RegisterResend
+    Unregister
+    UnregisterResend
+    Browse
+    ResolveHostname
+    Respond
+    CacheRefreshPTR
+    CacheRefreshSrvTxt
+    CacheRefreshAddr
+    KnownAnswerSuppression
+    CachedPTR
+    CachedSRV
+    CachedAddr
+    CachedTxt
+    CachedNSec
+    CachedSubtype
+    DnsRegistryProbe
+    DnsRegistryActive
+    DnsRegistryTimer
+    DnsRegistryNameChange
+    Timer
+}
+
+pub fn Counter.name(c: Counter) -> str {
+    match c {
+        .Register => "register"
+        .RegisterResend => "register-resend"
+        .Unregister => "unregister"
+        .UnregisterResend => "unregister-resend"
+        .Browse => "browse"
+        .ResolveHostname => "resolve-hostname"
+        .Respond => "respond"
+        .CacheRefreshPTR => "cache-refresh-ptr"
+        .CacheRefreshSrvTxt => "cache-refresh-srv-txt"
+        .CacheRefreshAddr => "cache-refresh-addr"
+        .KnownAnswerSuppression => "known-answer-suppression"
+        .CachedPTR => "cached-ptr"
+        .CachedSRV => "cached-srv"
+        .CachedAddr => "cached-addr"
+        .CachedTxt => "cached-txt"
+        .CachedNSec => "cached-nsec"
+        .CachedSubtype => "cached-subtype"
+        .DnsRegistryProbe => "dns-registry-probe"
+        .DnsRegistryActive => "dns-registry-active"
+        .DnsRegistryTimer => "dns-registry-timer"
+        .DnsRegistryNameChange => "dns-registry-name-change"
+        .Timer => "timer"
+    }
+}
+
+/// Selection of interfaces to enable or disable.
+pub struct IfSelection {
+    pub if_kind: IfKind
+    pub selected: bool
+}
+
+/// Selection of max outgoing packet size for matching interfaces.
+pub struct MaxPacketSizeSelection {
+    pub if_kind: IfKind
+    pub max_packet_size: u64
+}
+
+/// Binary min-heap of `u64` nanosecond timer deadlines.
+pub struct MinTimerHeap {
+    pub items: Vec<u64> = []
+}
+
+pub fn MinTimerHeap.new() -> MinTimerHeap {
+    MinTimerHeap { items: [] }
+}
+
+pub fn MinTimerHeap.len(h: MinTimerHeap) -> u64 {
+    h.items.len()
+}
+
+pub fn MinTimerHeap.peek(h: MinTimerHeap) -> Option<u64> {
+    if h.items.is_empty() { .None } else { .Some(h.items[0]) }
+}
+
+pub fn MinTimerHeap.push(mut h: MinTimerHeap, val: u64) {
+    h.items.push(val)
+    let idx = h.items.len() - 1
+    while idx > 0 {
+        let parent = (idx - 1) / 2
+        if h.items[idx] < h.items[parent] {
+            h.items.swap(idx, parent)
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+pub fn MinTimerHeap.pop(mut h: MinTimerHeap) -> Option<u64> {
+    if h.items.is_empty() {
+        return .None
+    }
+    let min_val = h.items[0]
+    let last_idx = h.items.len() - 1
+    if last_idx == 0 {
+        h.items.truncate(0)
+        return .Some(min_val)
+    }
+    let last_val = h.items[last_idx]
+    h.items.truncate(last_idx)
+    let _ = try { h.items.set(0, last_val)? }
+    let idx: u64 = 0
+    let n = h.items.len()
+    loop {
+        let left = idx * 2 + 1
+        let right = left + 1
+        let smallest = idx
+        if left < n && h.items[left] < h.items[smallest] {
+            smallest = left
+        }
+        if right < n && h.items[right] < h.items[smallest] {
+            smallest = right
+        }
+        if smallest == idx {
+            break
+        }
+        h.items.swap(idx, smallest)
+        idx = smallest
+    }
+    .Some(min_val)
+}
+
+pub fn MinTimerHeap.pop_till(mut h: MinTimerHeap, now_ns: u64) {
+    while h.peek() is .Some(v) && v <= now_ns {
+        let _ = h.pop()
+    }
+}
+
+/// Draws a pseudo-random `u64` in `[lo, hi)` using `std.sys.Random`.
+pub fn random_u64_range(lo: u64, hi: u64) -> u64 needs { std.sys.Random } {
+    if hi <= lo {
+        return lo
+    }
+    let span = hi - lo
+    let raw_res = try { std.sys.Random.bytes(8)? }
+    if raw_res is .Ok(bytes) && bytes.len() == 8 {
+        let v: u64 = bytes[0].to_u64()
+            | (bytes[1].to_u64() << 8)
+            | (bytes[2].to_u64() << 16)
+            | (bytes[3].to_u64() << 24)
+            | (bytes[4].to_u64() << 32)
+            | (bytes[5].to_u64() << 40)
+            | (bytes[6].to_u64() << 48)
+            | (bytes[7].to_u64() << 56)
+        lo + (v % span)
+    } else {
+        lo
+    }
+}
+
+/// Returns how long the host slept if wall-clock jumped ahead of monotonic time by
+/// more than `SLEEP_DETECTION_THRESHOLD_NS`.
+pub fn slept_duration(instant_elapsed_ns: u64, wall_elapsed_ns: Option<u64>) -> Option<u64> {
+    let .Some(wall) = wall_elapsed_ns else { return .None }
+    if wall <= instant_elapsed_ns {
+        return .None
+    }
+    let gap = wall - instant_elapsed_ns
+    if gap > SLEEP_DETECTION_THRESHOLD_NS { .Some(gap) } else { .None }
+}
+
+/// Whether a query sent to `dst` from `src` is an off-link unicast query (RFC 6762 §5.5).
+pub fn is_off_link_unicast(dst: IpAddr, src: IpAddr, intf_addrs: Set<IfAddr>) -> bool {
+    let to_group = match dst {
+        .V4(v4) => v4 == GROUP_ADDR_V4
+        .V6(v6) => v6 == GROUP_ADDR_V6
+    }
+    if to_group {
+        return false
+    }
+    if src is .V6(v6) {
+        if is_unicast_link_local(v6) {
+            return false
+        }
+    }
+    for ifa in intf_addrs.items_view() {
+        if valid_ip_on_intf(src, ifa) {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks if `name` ends with `._tcp.local.` or `._udp.local.`.
+pub fn check_domain_suffix(name: str) fails { Error } {
+    if !(name.ends_with("._tcp.local.") || name.ends_with("._udp.local.")) {
+        fail .Msg("mDNS service $name must end with '._tcp.local.' or '._udp.local.'")
+    }
+}
+
+/// Validates service name length in `_<name>._tcp.local.` / `_<name>._udp.local.`.
+pub fn check_service_name_length(ty_domain: str, limit: u8) fails { Error } {
+    if ty_domain.len() <= DOMAIN_LEN + 1 {
+        fail .Msg("Service type name cannot be empty: $ty_domain")
+    }
+    let svc_len = ty_domain.len() - DOMAIN_LEN - 1
+    if svc_len > limit.to_u64() {
+        fail .Msg("Service name length must be <= $limit bytes")
+    }
+}
+
+/// Validates that the first (instance) label of `fullname` fits in 63 wire bytes.
+pub fn check_instance_label_length(fullname: str) fails { Error } {
+    let (first, _) = split_first_label(fullname)
+    let wire_len = escaped_label_wire_len(first)
+    if wire_len > MAX_LABEL_BYTES {
+        fail .Msg("Instance label must be <= $MAX_LABEL_BYTES bytes on the wire, got $wire_len: $fullname")
+    }
+}
+
+/// Validates the service name inside a fullname `<instance>.<service>._tcp|udp.local.`.
+pub fn check_service_name(fullname: str) fails { Error } {
+    check_domain_suffix(fullname)?
+    let prefix = fullname[0..fullname.len() - DOMAIN_LEN].clone()
+    let parts = prefix.split(".")
+    if parts.is_empty() {
+        fail .Msg("No service name")
+    }
+    let raw_name = parts[parts.len() - 1]
+    if raw_name.is_empty() || raw_name.byte(0) != '_' {
+        fail .Msg("Service name must start with '_'")
+    }
+    let name = raw_name[1..raw_name.len()].clone()
+    if name.contains("--") {
+        fail .Msg("Service name must not contain '--'")
+    }
+    if name.starts_with("-") || name.ends_with("-") {
+        fail .Msg("Service name ($name) may not start or end with '-'")
+    }
+    let has_alpha = for i in 0..name.len() {
+        if std.text.is_ascii_alpha(name.byte(i)) { break true }
+    } else {
+        false
+    }
+    if !has_alpha {
+        fail .Msg("Service name must contain at least one letter (eg: 'A-Za-z')")
+    }
+}
+
+/// Validates a `.local.` hostname.
+pub fn check_hostname(hostname: str) fails { Error } {
+    if !hostname.ends_with(".local.") {
+        fail .Msg("Hostname must end with '.local.': $hostname")
+    }
+    if hostname == ".local." {
+        fail .Msg("The part of the hostname before '.local.' cannot be empty")
+    }
+    if hostname.len() > MAX_NAME_BYTES {
+        fail .Msg("Hostname length must be <= 255 bytes")
+    }
+    let labels = split_escaped_labels(hostname)
+    for label in labels {
+        let wire_len = escaped_label_wire_len(label)
+        if wire_len > MAX_LABEL_BYTES {
+            fail .Msg("Hostname label must be <= $MAX_LABEL_BYTES bytes on the wire, got $wire_len: $hostname")
+        }
+    }
+}
+
+/// Returns true if `name` has at least 5 dot-separated parts (`<inst>.<svc>._tcp.local.`).
+pub fn valid_instance_name(name: str) -> bool {
+    name.split(".").len() >= 5
+}
+
+/// Renames a conflicting service instance name per RFC 6762 §9 (`foo` -> `foo (2)` -> `foo (3)`).
+pub fn name_change(original: str) -> str {
+    let (first_part, rest) = split_first_label(original)
+    let base_name = first_part.clone()
+    let number: u64 = 2
+
+    let rpos = try { std.text.rfind(first_part, " (")? }
+    if rpos is .Ok(paren_pos) {
+        if first_part.ends_with(")") && paren_pos + 2 < first_part.len() - 1 {
+            let num_slice = first_part[paren_pos + 2..first_part.len() - 1].clone()
+            let parsed: Option<u64> = try { std.num.parse_u64(num_slice)? }
+            if parsed is .Some(n) && n < std.u32.MAX.to_u64() {
+                base_name = first_part[0..paren_pos].clone()
+                number = n + 1
+            }
+        }
+    }
+
+    let suffix = " ($number)"
+    let budget = sat_sub_u64(MAX_LABEL_BYTES, suffix.len())
+    let truncated = truncate_label_to_wire_len(base_name, budget)
+    let trimmed = std.text.trim_end(truncated)
+    "$trimmed$suffix$rest"
+}
+
+/// Renames a conflicting hostname per RFC 6762 §9 (`foo.local.` -> `foo-2.local.` -> `foo-3.local.`).
+pub fn hostname_change(original: str) -> str {
+    let (first_part, rest) = split_first_label(original)
+    let base_name = first_part.clone()
+    let number: u64 = 2
+
+    let rpos = try { std.text.rfind(first_part, "-")? }
+    if rpos is .Ok(hyphen_pos) {
+        if hyphen_pos + 1 < first_part.len() {
+            let num_slice = first_part[hyphen_pos + 1..first_part.len()].clone()
+            let parsed: Option<u64> = try { std.num.parse_u64(num_slice)? }
+            if parsed is .Some(n) && n < std.u32.MAX.to_u64() {
+                base_name = first_part[0..hyphen_pos].clone()
+                number = n + 1
+            }
+        }
+    }
+
+    let suffix = "-$number"
+    let budget = sat_sub_u64(MAX_LABEL_BYTES, suffix.len())
+    let truncated = truncate_label_to_wire_len(base_name, budget)
+    let end = truncated.len()
+    while end > 0 && truncated.byte(end - 1) == '-' {
+        end -= 1
+    }
+    let trimmed = truncated[0..end].clone()
+    "$trimmed$suffix$rest"
+}
+
+/// Resolves the effective max packet size for `(if_index, is_ipv4)` from `selections`.
+pub fn resolve_max_packet_size(
+    selections: [MaxPacketSizeSelection],
+    interfaces: [NetInterface],
+    if_index: u32,
+    is_ipv4: bool,
+) -> u64 {
+    let size = MAX_PKT_DEFAULT
+    for sel in selections {
+        let matched = for intf in interfaces {
+            if intf.index == if_index && intf.ip().is_ipv4() == is_ipv4 && sel.if_kind.matches(intf) {
+                break true
+            }
+        } else {
+            false
+        }
+        if matched {
+            size = sel.max_packet_size
+        }
+    }
+    size
+}
+
+/// Resolves `IfKind.Addr(ip)` to `IndexV4`/`IndexV6` against `interfaces`.
+pub fn resolve_addr_to_index(if_kind: IfKind, interfaces: [NetInterface]) -> IfKind {
+    if if_kind is .Addr(addr) {
+        for intf in interfaces {
+            if intf.ip() == addr {
+                return if addr.is_ipv4() {
+                    .IndexV4(intf.index)
+                } else {
+                    .IndexV6(intf.index)
+                }
+            }
+        }
+    }
+    if_kind.clone()
+}
+
+/// Returns true if `addr` is one of our own published addresses for `hostname`.
+pub fn is_own_address(
+    services: Map<str, ServiceInfo>,
+    dns_registry: DnsRegistry,
+    hostname: str,
+    addr: IpAddr,
+) -> bool {
+    let found = false
+    services.for_each { _, service =>
+        let original = service.server
+        let current = dns_registry.resolve_name(original)
+        let same_host = std.text.eq_ignore_ascii_case(original, hostname)
+            || std.text.eq_ignore_ascii_case(current, hostname)
+        if same_host && service.addresses.contains(addr) {
+            found = true
+        }
+    }
+    found
+}
+
+/// Returns false if `intf` has same-family addresses and `addr` is in none of their subnets.
+pub fn addr_on_intf_link(intf: MyIntf, addr: IpAddr) -> bool {
+    let has_same_family = false
+    for ifa in intf.addrs.items_view() {
+        if ifa.is_ipv4() == addr.is_ipv4() {
+            has_same_family = true
+            if valid_ip_on_intf(addr, ifa) {
+                return true
+            }
+        }
+    }
+    !has_same_family
+}

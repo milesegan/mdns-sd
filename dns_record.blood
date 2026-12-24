@@ -1,0 +1,777 @@
+namespace mdns_sd
+
+/// DNS resource record types per RFC 1035 section 3.2.2 and RFC 6762.
+@derive(Copy, Eq, Ord, Hash)
+pub enum RRType {
+    /// IPv4 address (1)
+    A
+    /// Canonical name (5)
+    CNAME
+    /// Domain name pointer (12)
+    PTR
+    /// Host information (13)
+    HINFO
+    /// Text strings (16)
+    TXT
+    /// IPv6 address (28)
+    AAAA
+    /// Service location (33)
+    SRV
+    /// Negative response (47)
+    NSEC
+    /// Service binding (64)
+    SVCB
+    /// HTTPS service binding (65)
+    HTTPS
+    /// Wildcard (255)
+    ANY
+}
+
+pub fn RRType.to_u16(t: RRType) -> u16 {
+    match t {
+        .A => 1
+        .CNAME => 5
+        .PTR => 12
+        .HINFO => 13
+        .TXT => 16
+        .AAAA => 28
+        .SRV => 33
+        .NSEC => 47
+        .SVCB => 64
+        .HTTPS => 65
+        .ANY => 255
+    }
+}
+
+pub fn RRType.from_u16(v: u16) -> Option<RRType> {
+    match v {
+        1 => .Some(.A)
+        5 => .Some(.CNAME)
+        12 => .Some(.PTR)
+        13 => .Some(.HINFO)
+        16 => .Some(.TXT)
+        28 => .Some(.AAAA)
+        33 => .Some(.SRV)
+        47 => .Some(.NSEC)
+        64 => .Some(.SVCB)
+        65 => .Some(.HTTPS)
+        255 => .Some(.ANY)
+        _ => .None
+    }
+}
+
+impl std.Show for RRType {
+    fn show(x: RRType, mut out: str) {
+        let s = match x {
+            .A => "TYPE_A"
+            .CNAME => "TYPE_CNAME"
+            .PTR => "TYPE_PTR"
+            .HINFO => "TYPE_HINFO"
+            .TXT => "TYPE_TXT"
+            .AAAA => "TYPE_AAAA"
+            .SRV => "TYPE_SRV"
+            .NSEC => "TYPE_NSEC"
+            .SVCB => "TYPE_SVCB"
+            .HTTPS => "TYPE_HTTPS"
+            .ANY => "TYPE_ANY"
+        }
+        out.push(s)
+    }
+}
+
+/// The class value for the Internet.
+pub const CLASS_IN: u16 = 1
+
+/// The class value that matches records of any class in a DNS question.
+pub const CLASS_ANY: u16 = 255
+
+/// Mask for the 15-bit class value without the top unicast/cache-flush bit.
+pub const CLASS_MASK: u16 = 0x7FFF
+
+/// Top bit of a question's class field requesting a unicast response (QU).
+pub const CLASS_UNICAST_RESPONSE: u16 = 0x8000
+
+/// Top bit of a resource record's class field requesting a cache flush.
+pub const CLASS_CACHE_FLUSH: u16 = 0x8000
+
+/// RFC 6762 §6.7: max TTL in a legacy unicast response.
+pub const LEGACY_UNICAST_MAX_TTL: u32 = 10
+
+/// Absolute max UDP payload for an mDNS packet over IPv4 (9000 - 20 - 8).
+pub const MAX_PKT_ABSOLUTE_IPV4: u64 = 8972
+
+/// Absolute max UDP payload for an mDNS packet over IPv6 (9000 - 40 - 8).
+pub const MAX_PKT_ABSOLUTE_IPV6: u64 = 8952
+
+/// Default max size of an outgoing mDNS packet (1500 - 40 - 8).
+pub const MAX_PKT_DEFAULT: u64 = 1452
+
+/// Max size of a single DNS label in bytes (RFC 1035 §2.3.4).
+pub const MAX_LABEL_BYTES: u64 = 63
+
+/// Max size of a whole domain name in bytes (RFC 1035 §2.3.4).
+pub const MAX_NAME_BYTES: u64 = 255
+
+/// DNS header length in bytes.
+pub const MSG_HEADER_LEN: u64 = 12
+
+/// Mask for the QR (Query/Response) bit in header flags.
+pub const FLAGS_QR_MASK: u16 = 0x8000
+
+/// Header flag for a query.
+pub const FLAGS_QR_QUERY: u16 = 0x0000
+
+/// Header flag for a response.
+pub const FLAGS_QR_RESPONSE: u16 = 0x8000
+
+/// Header flag for Authoritative Answer.
+pub const FLAGS_AA: u16 = 0x0400
+
+/// Header flag for Truncated (known-answer continuation).
+pub const FLAGS_TC: u16 = 0x0200
+
+/// One millisecond in nanoseconds.
+pub const NS_PER_MS: u64 = 1_000_000
+
+/// One second in nanoseconds.
+pub const NS_PER_SEC: u64 = 1_000_000_000
+
+/// Returns the absolute max mDNS packet payload size for the given IP family.
+pub fn max_pkt_absolute(is_ipv4: bool) -> u64 {
+    if is_ipv4 { MAX_PKT_ABSOLUTE_IPV4 } else { MAX_PKT_ABSOLUTE_IPV6 }
+}
+
+/// Returns `RRType.A` for IPv4 and `RRType.AAAA` for IPv6.
+pub fn ip_address_rr_type(address: IpAddr) -> RRType {
+    match address {
+        .V4(_) => .A
+        .V6(_) => .AAAA
+    }
+}
+
+/// Returns the expiration timestamp at `percent` of `ttl` seconds after `created_ns`.
+pub fn get_expiration_time(created_ns: u64, ttl: u32, percent: u32) -> u64 {
+    // ttl (s) * percent / 100 * 1e9 ns = ttl * percent * 10_000_000 ns
+    let delta_ns: u64 = ttl.to_u64() * percent.to_u64() * 10_000_000
+    if std.u64.MAX - created_ns < delta_ns {
+        std.u64.MAX
+    } else {
+        created_ns + delta_ns
+    }
+}
+
+/// Saturating subtraction on `u64`.
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0 }
+}
+
+/// Saturating addition on `u64`.
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+/// Common metadata for DNS questions and resource records.
+@derive(Eq)
+pub struct DnsEntry {
+    pub name: str
+    pub ty: RRType
+    pub class: u16
+    pub cache_flush: bool
+}
+
+pub fn DnsEntry.new(move name: str, ty: RRType, raw_class: u16) -> DnsEntry {
+    DnsEntry {
+        name: move name,
+        ty,
+        class: raw_class & CLASS_MASK,
+        cache_flush: (raw_class & CLASS_CACHE_FLUSH) != 0,
+    }
+}
+
+/// A DNS question entry.
+@derive(Eq)
+pub struct DnsQuestion {
+    pub entry: DnsEntry
+}
+
+pub fn DnsQuestion.new(move name: str, ty: RRType, raw_class: u16) -> DnsQuestion {
+    DnsQuestion { entry: DnsEntry.new(move name, ty, raw_class) }
+}
+
+pub fn DnsQuestion.entry_name(q: DnsQuestion) -> view str {
+    q.entry.name
+}
+
+pub fn DnsQuestion.entry_type(q: DnsQuestion) -> RRType {
+    q.entry.ty
+}
+
+/// Whether this question requests Internet-class records or any class.
+pub fn DnsQuestion.is_class_in_or_any(q: DnsQuestion) -> bool {
+    q.entry.class == CLASS_IN || q.entry.class == CLASS_ANY
+}
+
+/// The qclass as written on the wire, including the QU bit if set.
+pub fn DnsQuestion.wire_class(q: DnsQuestion) -> u16 {
+    if q.entry.cache_flush {
+        q.entry.class | CLASS_UNICAST_RESPONSE
+    } else {
+        q.entry.class
+    }
+}
+
+/// Typed payload of a DNS Resource Record.
+@derive(Eq)
+pub enum DnsRecordData {
+    Address { ip: IpAddr, interface_id: InterfaceId }
+    Pointer { alias: str }
+    Srv { priority: u16, weight: u16, port: u16, host: str }
+    Txt { text: Vec<u8> }
+    HostInfo { cpu: str, os: str }
+    NSec { next_domain: str, type_bitmap: Vec<u8> }
+}
+
+/// A DNS Resource Record with full TTL, refresh, expiration, and conflict-rename tracking.
+pub struct DnsRecord {
+    pub entry: DnsEntry
+    pub ttl: u32
+    pub created_ns: u64
+    pub expires_ns: u64
+    pub refresh_ns: u64
+    pub new_name: Option<str> = .None
+    pub data: DnsRecordData
+}
+
+pub fn DnsRecord.make(
+    move name: str,
+    ty: RRType,
+    raw_class: u16,
+    ttl: u32,
+    now_ns: u64,
+    move data: DnsRecordData,
+) -> DnsRecord {
+    let refresh_ns = get_expiration_time(now_ns, ttl, 80)
+    let expires_ns = get_expiration_time(now_ns, ttl, 100)
+    DnsRecord {
+        entry: DnsEntry.new(move name, ty, raw_class),
+        ttl,
+        created_ns: now_ns,
+        expires_ns,
+        refresh_ns,
+        new_name: .None,
+        data: move data,
+    }
+}
+
+pub fn DnsRecord.new_address(
+    move name: str,
+    ty: RRType,
+    raw_class: u16,
+    ttl: u32,
+    ip: IpAddr,
+    move interface_id: InterfaceId,
+    now_ns: u64,
+) -> DnsRecord {
+    DnsRecord.make(
+        move name,
+        ty,
+        raw_class,
+        ttl,
+        now_ns,
+        .Address { ip, interface_id: move interface_id },
+    )
+}
+
+pub fn DnsRecord.new_pointer(
+    move name: str,
+    ty: RRType,
+    raw_class: u16,
+    ttl: u32,
+    move alias: str,
+    now_ns: u64,
+) -> DnsRecord {
+    DnsRecord.make(move name, ty, raw_class, ttl, now_ns, .Pointer { alias: move alias })
+}
+
+pub fn DnsRecord.new_srv(
+    move name: str,
+    raw_class: u16,
+    ttl: u32,
+    priority: u16,
+    weight: u16,
+    port: u16,
+    move host: str,
+    now_ns: u64,
+) -> DnsRecord {
+    DnsRecord.make(
+        move name,
+        .SRV,
+        raw_class,
+        ttl,
+        now_ns,
+        .Srv { priority, weight, port, host: move host },
+    )
+}
+
+pub fn DnsRecord.new_txt(
+    move name: str,
+    raw_class: u16,
+    ttl: u32,
+    move text: Vec<u8>,
+    now_ns: u64,
+) -> DnsRecord {
+    DnsRecord.make(move name, .TXT, raw_class, ttl, now_ns, .Txt { text: move text })
+}
+
+pub fn DnsRecord.new_host_info(
+    move name: str,
+    ty: RRType,
+    raw_class: u16,
+    ttl: u32,
+    move cpu: str,
+    move os: str,
+    now_ns: u64,
+) -> DnsRecord {
+    DnsRecord.make(move name, ty, raw_class, ttl, now_ns, .HostInfo { cpu: move cpu, os: move os })
+}
+
+pub fn DnsRecord.new_nsec(
+    move name: str,
+    raw_class: u16,
+    ttl: u32,
+    move next_domain: str,
+    move type_bitmap: Vec<u8>,
+    now_ns: u64,
+) -> DnsRecord {
+    DnsRecord.make(
+        move name,
+        .NSEC,
+        raw_class,
+        ttl,
+        now_ns,
+        .NSec { next_domain: move next_domain, type_bitmap: move type_bitmap },
+    )
+}
+
+pub fn DnsRecord.get_name(r: DnsRecord) -> view str {
+    if r.new_name is .Some(n) { n } else { r.entry.name }
+}
+
+pub fn DnsRecord.get_original_name(r: DnsRecord) -> view str {
+    r.entry.name
+}
+
+pub fn DnsRecord.get_new_name(r: DnsRecord) -> Option<view str> {
+    if r.new_name is .Some(n) { .Some(n) } else { .None }
+}
+
+pub fn DnsRecord.set_new_name(mut r: DnsRecord, move name: str) {
+    if name == r.entry.name {
+        r.new_name = .None
+    } else {
+        r.new_name = .Some(move name)
+    }
+}
+
+pub fn DnsRecord.get_type(r: DnsRecord) -> RRType {
+    r.entry.ty
+}
+
+pub fn DnsRecord.get_class(r: DnsRecord) -> u16 {
+    r.entry.class
+}
+
+pub fn DnsRecord.get_cache_flush(r: DnsRecord) -> bool {
+    r.entry.cache_flush
+}
+
+pub fn DnsRecord.is_unique(r: DnsRecord) -> bool {
+    r.entry.cache_flush
+}
+
+pub fn DnsRecord.get_ttl(r: DnsRecord) -> u32 {
+    r.ttl
+}
+
+pub fn DnsRecord.get_created(r: DnsRecord) -> u64 {
+    r.created_ns
+}
+
+pub fn DnsRecord.get_expire_time(r: DnsRecord) -> u64 {
+    r.expires_ns
+}
+
+pub fn DnsRecord.get_refresh_time(r: DnsRecord) -> u64 {
+    r.refresh_ns
+}
+
+pub fn DnsRecord.is_expired(r: DnsRecord, now_ns: u64) -> bool {
+    now_ns >= r.expires_ns
+}
+
+/// Returns whether the record expires within 1 second (mDNS goodbye records have TTL 1).
+pub fn DnsRecord.expires_soon(r: DnsRecord, now_ns: u64) -> bool {
+    sat_add_u64(now_ns, NS_PER_SEC) >= r.expires_ns
+}
+
+pub fn DnsRecord.refresh_due(r: DnsRecord, now_ns: u64) -> bool {
+    now_ns >= r.refresh_ns
+}
+
+/// Returns whether `now_ns` has passed 50% of the record's TTL.
+pub fn DnsRecord.halflife_passed(r: DnsRecord, now_ns: u64) -> bool {
+    now_ns > get_expiration_time(r.created_ns, r.ttl, 50)
+}
+
+pub fn DnsRecord.refresh_no_more(mut r: DnsRecord) {
+    r.refresh_ns = get_expiration_time(r.created_ns, r.ttl, 100)
+}
+
+/// Returns true if this record is due for refresh, advancing the next refresh
+/// threshold per RFC 6762 §5.2 (80% -> 85% -> 90% -> 95% -> 100%).
+pub fn DnsRecord.refresh_maybe(mut r: DnsRecord, now_ns: u64) -> bool {
+    if r.is_expired(now_ns) || !r.refresh_due(now_ns) {
+        return false
+    }
+    let t80 = get_expiration_time(r.created_ns, r.ttl, 80)
+    let t85 = get_expiration_time(r.created_ns, r.ttl, 85)
+    let t90 = get_expiration_time(r.created_ns, r.ttl, 90)
+    if r.refresh_ns == t80 {
+        r.refresh_ns = t85
+    } else if r.refresh_ns == t85 {
+        r.refresh_ns = t90
+    } else if r.refresh_ns == t90 {
+        r.refresh_ns = get_expiration_time(r.created_ns, r.ttl, 95)
+    } else {
+        r.refresh_no_more()
+    }
+    true
+}
+
+/// If due for refresh, updates the refresh timestamp and returns it.
+pub fn DnsRecord.updated_refresh_time(mut r: DnsRecord, now_ns: u64) -> Option<u64> {
+    if r.refresh_maybe(now_ns) {
+        .Some(r.refresh_ns)
+    } else {
+        .None
+    }
+}
+
+pub fn DnsRecord.set_expire(mut r: DnsRecord, expire_at_ns: u64) {
+    r.expires_ns = expire_at_ns
+}
+
+pub fn DnsRecord.set_expire_sooner(mut r: DnsRecord, expire_at_ns: u64) {
+    if expire_at_ns < r.expires_ns {
+        r.expires_ns = expire_at_ns
+    }
+}
+
+/// Moves timestamps backward by `elapsed_ns` (used when the host wakes from sleep).
+pub fn DnsRecord.age_by(mut r: DnsRecord, elapsed_ns: u64) {
+    if r.created_ns >= elapsed_ns && r.expires_ns >= elapsed_ns && r.refresh_ns >= elapsed_ns {
+        r.created_ns -= elapsed_ns
+        r.expires_ns -= elapsed_ns
+        r.refresh_ns -= elapsed_ns
+    } else {
+        r.expires_ns = r.created_ns
+        r.refresh_ns = r.created_ns
+    }
+}
+
+pub fn DnsRecord.reset_ttl(mut r: DnsRecord, other: DnsRecord) {
+    r.ttl = other.ttl
+    r.created_ns = other.created_ns
+    r.expires_ns = get_expiration_time(r.created_ns, r.ttl, 100)
+    r.refresh_ns = if r.ttl > 1 {
+        get_expiration_time(r.created_ns, r.ttl, 80)
+    } else {
+        r.expires_ns
+    }
+}
+
+/// Updates `ttl` to reflect remaining lifetime as of `now_ns`.
+pub fn DnsRecord.update_ttl(mut r: DnsRecord, now_ns: u64) {
+    let elapsed_secs = sat_sub_u64(now_ns, r.created_ns) / NS_PER_SEC
+    if elapsed_secs >= r.ttl.to_u64() {
+        r.ttl = 0
+    } else {
+        r.ttl = (r.ttl.to_u64() - elapsed_secs).to_u32()
+    }
+}
+
+pub fn DnsRecord.zero_ttl(mut r: DnsRecord) {
+    r.ttl = 0
+}
+
+pub fn DnsRecord.address_scoped(r: DnsRecord) -> Option<ScopedIp> {
+    if r.data is .Address { ip, interface_id } {
+        .Some(ScopedIp.from_ip_and_intf(ip, interface_id.clone()))
+    } else {
+        .None
+    }
+}
+
+pub fn DnsRecord.address_ip(r: DnsRecord) -> Option<IpAddr> {
+    if r.data is .Address { ip, .. } { .Some(ip) } else { .None }
+}
+
+pub fn DnsRecord.ptr_alias(r: DnsRecord) -> Option<view str> {
+    if r.data is .Pointer { alias } { .Some(alias) } else { .None }
+}
+
+pub fn DnsRecord.srv_host(r: DnsRecord) -> Option<view str> {
+    if r.data is .Srv { host, .. } { .Some(host) } else { .None }
+}
+
+pub fn DnsRecord.srv_port(r: DnsRecord) -> Option<u16> {
+    if r.data is .Srv { port, .. } { .Some(port) } else { .None }
+}
+
+pub fn DnsRecord.set_srv_host(mut r: DnsRecord, move new_host: str) {
+    if r.data is .Srv { priority, weight, port, .. } {
+        r.data = .Srv { priority, weight, port, host: move new_host }
+    }
+}
+
+pub fn DnsRecord.txt_bytes(r: DnsRecord) -> Option<[u8]> {
+    if r.data is .Txt { text } { .Some(text.view_of()) } else { .None }
+}
+
+/// Decodes the RR types present in an NSEC record's type bitmap (window block 0).
+pub fn nsec_bitmap_types(type_bitmap: [u8]) -> Vec<u16> {
+    let results: Vec<u16> = []
+    let bit_num: u16 = 0
+    for byte in type_bitmap {
+        let bit_mask: u8 = 0x80
+        for _ in 0..8 {
+            if (byte & bit_mask) != 0 {
+                results.push(bit_num)
+            }
+            bit_num += 1
+            bit_mask >>= 1
+        }
+    }
+    results
+}
+
+/// Returns whether `other` matches `r` except TTL (including entry and rdata).
+pub fn DnsRecord.matches(r: DnsRecord, other: DnsRecord) -> bool {
+    if r.entry != other.entry {
+        return false
+    }
+    match r.data {
+        .Address { ip, interface_id } => {
+            if other.data is .Address { ip: o_ip, interface_id: o_id } {
+                ip == o_ip && interface_id == o_id
+            } else {
+                false
+            }
+        }
+        .Pointer { alias } => {
+            if other.data is .Pointer { alias: o_alias } {
+                alias == o_alias
+            } else {
+                false
+            }
+        }
+        .Srv { priority, weight, port, host } => {
+            if other.data is .Srv { priority: op, weight: ow, port: oport, host: ohost } {
+                host == ohost && port == oport && weight == ow && priority == op
+            } else {
+                false
+            }
+        }
+        .Txt { text } => {
+            if other.data is .Txt { text: otext } {
+                text == otext
+            } else {
+                false
+            }
+        }
+        .HostInfo { cpu, os } => {
+            if other.data is .HostInfo { cpu: ocpu, os: oos } {
+                cpu == ocpu && os == oos
+            } else {
+                false
+            }
+        }
+        .NSec { next_domain, type_bitmap } => {
+            if other.data is .NSec { next_domain: onext, type_bitmap: obm } {
+                next_domain == onext && type_bitmap == obm
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Returns whether `other` has identical rdata to `r` (ignoring name, class, TTL, interface_id).
+pub fn DnsRecord.rrdata_match(r: DnsRecord, other: DnsRecord) -> bool {
+    match r.data {
+        .Address { ip, .. } => {
+            if other.data is .Address { ip: o_ip, .. } { ip == o_ip } else { false }
+        }
+        .Pointer { alias } => {
+            if other.data is .Pointer { alias: o_alias } { alias == o_alias } else { false }
+        }
+        .Srv { priority, weight, port, host } => {
+            if other.data is .Srv { priority: op, weight: ow, port: oport, host: ohost } {
+                host == ohost && port == oport && weight == ow && priority == op
+            } else {
+                false
+            }
+        }
+        .Txt { text } => {
+            if other.data is .Txt { text: otext } { text == otext } else { false }
+        }
+        .HostInfo { cpu, os } => {
+            if other.data is .HostInfo { cpu: ocpu, os: oos } { cpu == ocpu && os == oos } else { false }
+        }
+        .NSec { next_domain, type_bitmap } => {
+            if other.data is .NSec { next_domain: onext, type_bitmap: obm } {
+                next_domain == onext && type_bitmap == obm
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn cmp_u16(a: u16, b: u16) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+/// Byte-level comparison of `rdata` per RFC 6762 §8.2.
+pub fn DnsRecord.compare_rdata(r: DnsRecord, other: DnsRecord) -> Ordering {
+    match r.data {
+        .Address { ip, .. } => {
+            if other.data is .Address { ip: o_ip, .. } {
+                if ip < o_ip { .Less } else if ip > o_ip { .Greater } else { .Equal }
+            } else {
+                .Greater
+            }
+        }
+        .Pointer { alias } => {
+            if other.data is .Pointer { alias: o_alias } {
+                cmp_str(alias, o_alias)
+            } else {
+                .Greater
+            }
+        }
+        .Srv { priority, weight, port, host } => {
+            if other.data is .Srv { priority: op, weight: ow, port: oport, host: ohost } {
+                let c1 = cmp_u16(priority, op)
+                if c1 != .Equal { return c1 }
+                let c2 = cmp_u16(weight, ow)
+                if c2 != .Equal { return c2 }
+                let c3 = cmp_u16(port, oport)
+                if c3 != .Equal { return c3 }
+                cmp_str(host, ohost)
+            } else {
+                .Greater
+            }
+        }
+        .Txt { text } => {
+            if other.data is .Txt { text: otext } {
+                cmp_bytes(text, otext)
+            } else {
+                .Greater
+            }
+        }
+        .HostInfo { cpu, os } => {
+            if other.data is .HostInfo { cpu: ocpu, os: oos } {
+                let c = cmp_str(cpu, ocpu)
+                if c != .Equal { c } else { cmp_str(os, oos) }
+            } else {
+                .Greater
+            }
+        }
+        .NSec { next_domain, type_bitmap } => {
+            if other.data is .NSec { next_domain: onext, type_bitmap: obm } {
+                let c = cmp_str(next_domain, onext)
+                if c != .Equal { c } else { cmp_bytes(type_bitmap, obm) }
+            } else {
+                .Greater
+            }
+        }
+    }
+}
+
+/// Lexicographical comparison for simultaneous probe tiebreaking (RFC 6762 §8.2).
+pub fn DnsRecord.compare(r: DnsRecord, other: DnsRecord) -> Ordering {
+    let c_class = cmp_u16(r.get_class(), other.get_class())
+    if c_class != .Equal {
+        return c_class
+    }
+    let c_ty = cmp_u16(r.get_type().to_u16(), other.get_type().to_u16())
+    if c_ty != .Equal {
+        return c_ty
+    }
+    r.compare_rdata(other)
+}
+
+/// Human-readable representation of rdata (also used in rate-limit keys).
+pub fn DnsRecord.rdata_print(r: DnsRecord) -> str {
+    match r.data {
+        .Address { ip, .. } => ip.text()
+        .Pointer { alias } => alias.clone()
+        .Srv { priority, weight, port, host } => {
+            "priority: $priority, weight: $weight, port: $port, host: $host"
+        }
+        .Txt { text } => bytes_to_hex(text)
+        .HostInfo { cpu, os } => "cpu: $cpu, os: $os"
+        .NSec { next_domain, type_bitmap } => {
+            "next_domain: $next_domain, type_bitmap len: ${type_bitmap.len()}"
+        }
+    }
+}
+
+/// Returns true if `other` suppresses `r` per RFC 6762 §7.1 known-answer suppression.
+pub fn DnsRecord.suppressed_by_answer(r: DnsRecord, other: DnsRecord) -> bool {
+    r.matches(other) && other.ttl > (r.ttl / 2) && other.ttl <= r.ttl
+}
+
+/// Returns true if any answer in `answers` suppresses `r`.
+pub fn DnsRecord.suppressed_by_answers(r: DnsRecord, answers: [DnsRecord]) -> bool {
+    for ans in answers {
+        if r.suppressed_by_answer(ans) {
+            return true
+        }
+    }
+    false
+}
+
+/// Formats bytes as lowercase hex with a `"0x"` prefix.
+pub fn bytes_to_hex(slice: [u8]) -> str {
+    let hex_digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(slice.len() * 2 + 2)
+    b.push_str("0x")
+    for byte in slice {
+        let hi: u64 = (byte >> 4).to_u64()
+        let lo: u64 = (byte & 0x0F).to_u64()
+        b.push_byte(hex_digits.byte(hi))
+        b.push_byte(hex_digits.byte(lo))
+    }
+    b.to_str() ?? "0x"
+}

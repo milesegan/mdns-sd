@@ -1,0 +1,225 @@
+namespace mdns_sd
+
+test "dns wire query and response roundtrip" {
+    let now: u64 = 1_000_000_000
+    let intf = InterfaceId { name: "lo0", index: 1 }
+
+    // Query roundtrip
+    let q = DnsOutgoing.new(FLAGS_QR_QUERY)
+    q.add_question("_http._tcp.local.", .PTR)
+    q.add_question("myhost.local.", .A)
+    let pkts = q.to_data_on_wire(MAX_PKT_DEFAULT, true)
+    assert pkts.len() == 1
+
+    let parsed_q = DnsIncoming.parse(pkts[0], intf.clone(), now)?
+    assert parsed_q.is_query()
+    assert !parsed_q.is_response()
+    assert parsed_q.questions.len() == 2
+    assert parsed_q.questions[0].entry.name == "_http._tcp.local."
+    assert parsed_q.questions[0].entry.ty == .PTR
+    assert parsed_q.questions[1].entry.name == "myhost.local."
+    assert parsed_q.questions[1].entry.ty == .A
+
+    // Response roundtrip with PTR, SRV, TXT, A, AAAA, NSEC
+    let resp = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    resp.add_answer_record(DnsRecord.new_pointer(
+        "_http._tcp.local.",
+        .PTR,
+        CLASS_IN,
+        4500,
+        "my-web._http._tcp.local.",
+        now,
+    ))
+    resp.add_additional_answer(DnsRecord.new_srv(
+        "my-web._http._tcp.local.",
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        120,
+        0,
+        0,
+        8080,
+        "myhost.local.",
+        now,
+    ))
+    let props = TxtProperties.from_pairs([("path", "/index.html"), ("ver", "2")])
+    resp.add_additional_answer(DnsRecord.new_txt(
+        "my-web._http._tcp.local.",
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        4500,
+        encode_txt(props.properties),
+        now,
+    ))
+    resp.add_additional_answer(DnsRecord.new_address(
+        "myhost.local.",
+        .A,
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        120,
+        IpAddr.v4(192, 168, 1, 42),
+        intf.clone(),
+        now,
+    ))
+    resp.add_additional_answer(DnsRecord.new_address(
+        "myhost.local.",
+        .AAAA,
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        120,
+        IpAddr.v6([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        intf.clone(),
+        now,
+    ))
+    resp.add_additional_answer(DnsRecord.new_nsec(
+        "myhost.local.",
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        120,
+        "myhost.local.",
+        [0x40, 0, 0, 0x08],
+        now,
+    ))
+
+    let rpkts = resp.to_data_on_wire(MAX_PKT_DEFAULT, true)
+    assert rpkts.len() == 1
+    let parsed_r = DnsIncoming.parse(rpkts[0], intf, now)?
+    assert parsed_r.is_response()
+    assert parsed_r.answers.len() == 1
+    assert parsed_r.additional.len() == 5
+
+    assert parsed_r.answers[0].get_type() == .PTR
+    assert parsed_r.answers[0].ptr_alias() == .Some("my-web._http._tcp.local.")
+    assert parsed_r.additional[0].get_type() == .SRV
+    assert parsed_r.additional[0].srv_port() == .Some(8080)
+    assert parsed_r.additional[0].srv_host() == .Some("myhost.local.")
+    assert parsed_r.additional[0].get_cache_flush()
+    assert parsed_r.additional[2].address_ip() == .Some(IpAddr.v4(192, 168, 1, 42))
+    assert parsed_r.additional[3].address_ip() == .Some(IpAddr.v6([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))
+    if parsed_r.additional[4].data is .NSec { type_bitmap, .. } {
+        let types = nsec_bitmap_types(type_bitmap)
+        assert types.len() == 2
+        assert types[0] == 1
+        assert types[1] == 28
+    } else {
+        assert false
+    }
+}
+
+test "rfc 6763 escaped instance names roundtrip over wire" {
+    let now: u64 = 1_000_000_000
+    let escaped = escape_instance_name("L.A.R.A\\Hub")
+    assert escaped == "L\\.A\\.R\\.A\\\\Hub"
+    let fullname = "$escaped._lara._tcp.local."
+    assert instance_name_unescaped(fullname) == "L.A.R.A\\Hub"
+    assert instance_name_unescaped("my-service._http._tcp.local.") == "my-service"
+
+    let out = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    out.add_answer_record(DnsRecord.new_pointer(
+        "_lara._tcp.local.",
+        .PTR,
+        CLASS_IN,
+        4500,
+        fullname.clone(),
+        now,
+    ))
+    let pkts = out.to_data_on_wire(MAX_PKT_DEFAULT, true)
+    assert pkts.len() == 1
+    let parsed = DnsIncoming.parse(pkts[0], InterfaceId {}, now)?
+    assert parsed.answers.len() == 1
+    assert parsed.answers[0].ptr_alias() == .Some(fullname)
+}
+
+test "dns wire goodbye ttl 0 becomes ttl 1 in response" {
+    let now: u64 = 10_000_000_000
+    let out = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    out.add_answer_record(DnsRecord.new_pointer(
+        "_http._tcp.local.",
+        .PTR,
+        CLASS_IN,
+        0,
+        "gone._http._tcp.local.",
+        now,
+    ))
+    let pkts = out.to_data_on_wire(MAX_PKT_DEFAULT, true)
+    let parsed = DnsIncoming.parse(pkts[0], InterfaceId {}, now)?
+    assert parsed.answers.len() == 1
+    assert parsed.answers[0].get_ttl() == 1
+}
+
+test "dns wire rejects forward or self compression pointers" {
+    // 12-byte header with 1 question, followed by pointer 0xC0 0x0C pointing to itself (offset 12)
+    let raw: Vec<u8> = [
+        0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+        0xC0, 0x0C, 0, 12, 0, 1,
+    ]
+    let res = try { DnsIncoming.parse(raw, InterfaceId {}, 0)? }
+    assert res is .Err(_)
+}
+
+test "dns wire multi-packet query sets TC flag on non-final packets" {
+    let now: u64 = 1_000_000_000
+    let out = DnsOutgoing.new(FLAGS_QR_QUERY)
+    out.add_question("_http._tcp.local.", .PTR)
+    for i in 0..40 {
+        out.add_answer_record(DnsRecord.new_pointer(
+            "_http._tcp.local.",
+            .PTR,
+            CLASS_IN,
+            4500,
+            "instance-number-long-name-$i._http._tcp.local.",
+            now,
+        ))
+    }
+    let pkts = out.to_packets(512, true)
+    assert pkts.len() > 1
+    for i in 0..pkts.len() - 1 {
+        let flags = read_u16_be(pkts[i].data, 2)
+        assert (flags & FLAGS_TC) != 0
+    }
+    let last_flags = read_u16_be(pkts[pkts.len() - 1].data, 2)
+    assert (last_flags & FLAGS_TC) == 0
+}
+
+test "dns wire legacy unicast response clears cache flush and caps ttl" {
+    let now: u64 = 1_000_000_000
+    let out = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    out.set_id(0x1234)
+    out.set_multicast(false)
+    out.add_question("myhost.local.", .A)
+    out.add_answer_record(DnsRecord.new_address(
+        "myhost.local.",
+        .A,
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        120,
+        IpAddr.v4(10, 0, 0, 5),
+        InterfaceId {},
+        now,
+    ))
+    out.update_records_for_legacy_unicast()
+
+    let pkts = out.to_data_on_wire(MAX_PKT_DEFAULT, true)
+    let parsed = DnsIncoming.parse(pkts[0], InterfaceId {}, now)?
+    assert parsed.id == 0x1234
+    assert parsed.questions.len() == 1
+    assert parsed.answers.len() == 1
+    assert !parsed.answers[0].get_cache_flush()
+    assert parsed.answers[0].get_ttl() == LEGACY_UNICAST_MAX_TTL
+}
+
+test "known answer suppression and tiebreak record comparison" {
+    let now: u64 = 1_000_000_000
+    let ours = DnsRecord.new_pointer("_http._tcp.local.", .PTR, CLASS_IN, 100, "a._http._tcp.local.", now)
+    let fresh_ka = DnsRecord.new_pointer("_http._tcp.local.", .PTR, CLASS_IN, 60, "a._http._tcp.local.", now)
+    let stale_ka = DnsRecord.new_pointer("_http._tcp.local.", .PTR, CLASS_IN, 40, "a._http._tcp.local.", now)
+    let over_ka = DnsRecord.new_pointer("_http._tcp.local.", .PTR, CLASS_IN, 120, "a._http._tcp.local.", now)
+    assert ours.suppressed_by_answer(fresh_ka)
+    assert !ours.suppressed_by_answer(stale_ka)
+    assert !ours.suppressed_by_answer(over_ka)
+
+    let a_low = DnsRecord.new_address("h.local.", .A, CLASS_IN, 120, IpAddr.v4(10, 0, 0, 1), InterfaceId {}, now)
+    let a_high = DnsRecord.new_address("h.local.", .A, CLASS_IN, 120, IpAddr.v4(10, 0, 0, 2), InterfaceId {}, now)
+    assert a_low.compare(a_high) == .Less
+    assert a_high.compare(a_low) == .Greater
+    assert a_low.compare(a_low) == .Equal
+}
+
+test "escaped label wire length and truncation preserve escape pairs" {
+    assert escaped_label_wire_len("a\\.b\\\\c") == 5
+    assert truncate_label_to_wire_len("a\\.b", 2) == "a\\."
+    assert truncate_label_to_wire_len("a\\.b", 1) == "a"
+}

@@ -1,0 +1,274 @@
+namespace mdns_sd
+
+priv fn expect(cond: bool, msg: str) fails { Error } {
+    if !cond {
+        fail .Msg(msg.clone())
+    }
+}
+
+test "daemon status, options, metrics, and clean shutdown" {
+    provide { MdnsHost, std.tasks.PoolTasks } {
+        let ok = ServiceDaemon.with_port(5454) { daemon =>
+            let st_ch = daemon.status()?
+            let st = st_ch.recv_timeout(3 * NS_PER_SEC)
+            std.sync.Channel.release(move st_ch)
+            expect(st is .Ok(.Running(_)), "expected Running status")?
+
+            daemon.set_ip_check_interval(9)?
+            let got_iv = daemon.get_ip_check_interval()?
+            expect(got_iv == 9, "expected ip check interval 9")?
+
+            let m_ch = daemon.get_metrics()?
+            let m = m_ch.recv_timeout(3 * NS_PER_SEC)
+            std.sync.Channel.release(move m_ch)
+            expect(m is .Ok(metrics) && metrics.get("cached-ptr") == .Some(0), "expected cached-ptr == 0")?
+
+            // Validation errors
+            expect((try { daemon.set_service_name_len_max(31)? }) is .Err(.Msg(_)), "expected len_max error")?
+            expect((try { daemon.set_max_packet_size([.All], 100)? }) is .Err(.Msg(_)), "expected max_packet_size error")?
+            let bad_browse = try {
+                let bad_ch = daemon.browse("_bad._tcp")?
+                std.sync.Channel.release(move bad_ch)
+            }
+            expect(bad_browse is .Err(.Msg(_)), "expected browse domain suffix error")?
+            true
+        }?
+        assert ok
+    }
+}
+
+test "daemon end-to-end register, browse, resolve, and unregister over loopback" {
+    provide { MdnsHost, std.tasks.PoolTasks } {
+        let verified = ServiceDaemon.with_port(5455) { daemon =>
+            daemon.disable_interface([.All])?
+            daemon.enable_interface([.LoopbackV4])?
+
+            let ty = "_blood-mdns._udp.local."
+            let browse_ch = daemon.browse(ty)?
+            defer std.sync.Channel.release(move browse_ch)
+
+            let props = TxtProperties.from_pairs([("k1", "hello"), ("k2", "world")])
+            let info = ServiceInfo.new(
+                ty,
+                "my-inst",
+                "blood-test-host.local.",
+                "127.0.0.1",
+                5200,
+                move props,
+            )?
+            info.set_requires_probe(false)
+            let fullname = info.fullname.clone()
+            daemon.register(move info)?
+
+            let found_resolved = false
+            for _ in 0..30 {
+                match browse_ch.recv_timeout(2 * NS_PER_SEC) {
+                    .Ok(.ServiceResolved(resolved)) => {
+                        if resolved.fullname == fullname {
+                            expect(resolved.port == 5200, "wrong port")?
+                            expect(resolved.host == "blood-test-host.local.", "wrong host")?
+                            expect(resolved.get_property_val_str("k1") == .Some("hello"), "wrong k1")?
+                            expect(resolved.get_property_val_str("K2") == .Some("world"), "wrong K2")?
+                            expect(resolved.get_addresses_v4().contains(std.sys.Ipv4Addr.LOCALHOST), "missing localhost")?
+                            found_resolved = true
+                            break
+                        }
+                    }
+                    .Ok(_) => ()
+                    .Err(_) => break
+                }
+            }
+            expect(found_resolved, "service was not resolved")?
+
+            let unreg_ch = daemon.unregister(fullname)?
+            let unreg_res = unreg_ch.recv_timeout(3 * NS_PER_SEC)
+            std.sync.Channel.release(move unreg_ch)
+            expect(unreg_res == .Ok(.OK), "expected UnregisterStatus.OK")?
+
+            let unreg_ch2 = daemon.unregister(fullname)?
+            let unreg_res2 = unreg_ch2.recv_timeout(3 * NS_PER_SEC)
+            std.sync.Channel.release(move unreg_ch2)
+            expect(unreg_res2 == .Ok(.NotFound), "expected UnregisterStatus.NotFound")?
+
+            daemon.stop_browse(ty)?
+            true
+        }?
+        assert verified
+    }
+}
+
+test "daemon hostname resolution and timeout over loopback" {
+    provide { MdnsHost, std.tasks.PoolTasks } {
+        let ok = ServiceDaemon.with_port(5456) { daemon =>
+            daemon.disable_interface([.All])?
+            daemon.enable_interface([.LoopbackV4])?
+
+            let info = ServiceInfo.new(
+                "_blood-host._udp.local.",
+                "host-inst",
+                "resolve-me.local.",
+                "127.0.0.1",
+                5300,
+                TxtProperties.new(),
+            )?
+            info.set_requires_probe(false)
+            daemon.register(move info)?
+
+            let hr_ch = daemon.resolve_hostname("resolve-me.local.", .Some(3000))?
+            defer std.sync.Channel.release(move hr_ch)
+
+            let got_addr = false
+            for _ in 0..20 {
+                match hr_ch.recv_timeout(2 * NS_PER_SEC) {
+                    .Ok(.AddressesFound { hostname, addresses }) => {
+                        if std.text.eq_ignore_ascii_case(hostname, "resolve-me.local.") && !addresses.is_empty() {
+                            got_addr = true
+                            break
+                        }
+                    }
+                    .Ok(_) => ()
+                    .Err(_) => break
+                }
+            }
+            expect(got_addr, "hostname was not resolved")?
+            daemon.stop_resolve_hostname("resolve-me.local.")?
+
+            let timeout_ch = daemon.resolve_hostname("no-such-host-xyz.local.", .Some(150))?
+            defer std.sync.Channel.release(move timeout_ch)
+            let timed_out = false
+            for _ in 0..10 {
+                match timeout_ch.recv_timeout(2 * NS_PER_SEC) {
+                    .Ok(.SearchTimeout(_)) => {
+                        timed_out = true
+                        break
+                    }
+                    .Ok(_) => ()
+                    .Err(_) => break
+                }
+            }
+            expect(timed_out, "expected SearchTimeout")?
+            true
+        }?
+        assert ok
+    }
+}
+
+test "daemon probing, monitor announce, and live subtypes over loopback" {
+    provide { MdnsHost, std.tasks.PoolTasks } {
+        let ok = ServiceDaemon.with_port(5457) { daemon =>
+            daemon.disable_interface([.All])?
+            daemon.enable_interface([.LoopbackV4])?
+
+            let mon_ch = daemon.monitor()?
+            defer std.sync.Channel.release(move mon_ch)
+
+            let ty = "_blood-sub._tcp.local."
+            let sub = "_printer._sub._blood-sub._tcp.local."
+            let browse_ch = daemon.browse_with(ty, BrowseOptions.new().with_live_subtypes(true))?
+            defer std.sync.Channel.release(move browse_ch)
+
+            let info = ServiceInfo.new(
+                sub,
+                "probed-inst",
+                "probed-host.local.",
+                "127.0.0.1",
+                8081,
+                TxtProperties.new(),
+            )?
+            let fullname = info.fullname.clone()
+            daemon.register(move info)?
+
+            let saw_announce = false
+            for _ in 0..20 {
+                match mon_ch.recv_timeout(3 * NS_PER_SEC) {
+                    .Ok(.Announce { fullname: fn_str, .. }) => {
+                        if fn_str == fullname {
+                            saw_announce = true
+                            break
+                        }
+                    }
+                    .Ok(_) => ()
+                    .Err(_) => break
+                }
+            }
+            expect(saw_announce, "expected Announce event from monitor")?
+
+            let saw_subtype = false
+            for _ in 0..30 {
+                match browse_ch.recv_timeout(3 * NS_PER_SEC) {
+                    .Ok(.ServiceResolved(resolved)) => {
+                        if resolved.fullname == fullname && resolved.live_subtypes.contains(sub) {
+                            saw_subtype = true
+                            break
+                        }
+                    }
+                    .Ok(_) => ()
+                    .Err(_) => break
+                }
+            }
+            expect(saw_subtype, "expected ServiceResolved with live subtype")?
+            true
+        }?
+        assert ok
+    }
+}
+
+test "daemon meta-query and addr_auto discovery over loopback" {
+    provide { MdnsHost, std.tasks.PoolTasks } {
+        let ok = ServiceDaemon.with_port(5458) { daemon =>
+            daemon.disable_interface([.All])?
+            daemon.enable_interface([.LoopbackV4])?
+
+            let ty = "_blood-auto._tcp.local."
+            let info = ServiceInfo.new(
+                ty,
+                "auto-inst",
+                "auto-host.local.",
+                "",
+                9090,
+                TxtProperties.from_pairs([("mode", "auto")]),
+            )?.enable_addr_auto()
+            info.set_requires_probe(false)
+            daemon.register(move info)?
+
+            // Browse meta-query _services._dns-sd._udp.local.
+            let meta_ch = daemon.browse(META_QUERY)?
+            defer std.sync.Channel.release(move meta_ch)
+
+            let saw_type = false
+            for _ in 0..20 {
+                match meta_ch.recv_timeout(2 * NS_PER_SEC) {
+                    .Ok(.ServiceFound { fullname, .. }) => {
+                        if fullname == ty {
+                            saw_type = true
+                            break
+                        }
+                    }
+                    .Ok(_) => ()
+                    .Err(_) => break
+                }
+            }
+            expect(saw_type, "meta-query did not discover registered service type")?
+
+            // Share daemon handle and verify cache-only browse works cleanly
+            let shared = daemon.share()
+            defer ServiceDaemon.release(move shared)
+            let cache_ch = shared.browse_cache("_never-seen._udp.local.")?
+            defer std.sync.Channel.release(move cache_ch)
+            let saw_stopped = false
+            for _ in 0..5 {
+                match cache_ch.recv_timeout(2 * NS_PER_SEC) {
+                    .Ok(.SearchStopped(_)) => {
+                        saw_stopped = true
+                        break
+                    }
+                    .Ok(_) => ()
+                    .Err(_) => break
+                }
+            }
+            expect(saw_stopped, "cache-only browse did not emit SearchStopped")?
+            true
+        }?
+        assert ok
+    }
+}

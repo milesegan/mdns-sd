@@ -1,0 +1,833 @@
+namespace mdns_sd
+
+/// Bitflags for filtering cached address records by IP version.
+@derive(Copy, Eq)
+pub struct IpType {
+    pub bits: u8
+}
+
+pub const IP_TYPE_V4: IpType = IpType { bits: 0b01 }
+pub const IP_TYPE_V6: IpType = IpType { bits: 0b10 }
+pub const IP_TYPE_BOTH: IpType = IpType { bits: 0b11 }
+
+pub fn IpType.contains(t: IpType, other: IpType) -> bool {
+    (t.bits & other.bits) == other.bits
+}
+
+/// Outcome of evicting expired records or records on a removed interface.
+pub struct RemovalResult {
+    /// Map of `ty_domain -> Set<instance_fullname>` for fully removed instances.
+    pub removed_instances: Map<str, Set<str>>
+    /// Instances that lost some records (SRV/TXT/ADDR) but still exist.
+    pub modified_instances: Set<str>
+}
+
+/// A cached DNS record tagged with the interface it was received on.
+pub struct DnsRecordIntf {
+    pub record: DnsRecord
+    pub src_intf: InterfaceId
+}
+
+/// Per-interface cache for PTR, SRV, TXT, A/AAAA, and NSEC records.
+pub struct DnsCache {
+    pub ptr: Map<str, Vec<DnsRecordIntf>> = Map.new()
+    pub srv: Map<str, Vec<DnsRecordIntf>> = Map.new()
+    pub txt: Map<str, Vec<DnsRecordIntf>> = Map.new()
+    pub addr: Map<str, Vec<DnsRecordIntf>> = Map.new()
+    pub nsec: Map<str, Vec<DnsRecordIntf>> = Map.new()
+}
+
+pub fn DnsCache.new() -> DnsCache {
+    DnsCache {}
+}
+
+priv fn count_records_in(m: Map<str, Vec<DnsRecordIntf>>) -> u64 {
+    let total: u64 = 0
+    m.for_each { _, v => total += v.len() }
+    total
+}
+
+pub fn DnsCache.ptr_count(c: DnsCache) -> u64 { count_records_in(c.ptr) }
+pub fn DnsCache.srv_count(c: DnsCache) -> u64 { count_records_in(c.srv) }
+pub fn DnsCache.txt_count(c: DnsCache) -> u64 { count_records_in(c.txt) }
+pub fn DnsCache.addr_count(c: DnsCache) -> u64 { count_records_in(c.addr) }
+pub fn DnsCache.nsec_count(c: DnsCache) -> u64 { count_records_in(c.nsec) }
+
+pub fn DnsCache.subtype_count(c: DnsCache) -> u64 {
+    let total: u64 = 0
+    c.ptr.for_each { name, recs =>
+        if split_sub_domain(name).1 is .Some(_) {
+            total += recs.len()
+        }
+    }
+    total
+}
+
+/// Returns subtypes (`<sub>._sub.<primary_type>`) with a live PTR pointing to `instance`.
+pub fn DnsCache.live_subtypes(c: DnsCache, primary_type: str, instance: str, now_ns: u64) -> Set<str> {
+    let out: Set<str> = Set.new()
+    c.ptr.for_each { name, recs =>
+        let (ty, sub_opt) = split_sub_domain(name)
+        if sub_opt is .Some(_) && ty == primary_type {
+            for r in recs {
+                if !r.record.expires_soon(now_ns) {
+                    if r.record.ptr_alias() is .Some(alias) && alias == instance {
+                        let _ = out.insert(name.clone())
+                        break
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns `(primary_type, instance)` pairs for subtype PTRs that naturally expired
+/// (excluding TTL<=1 goodbyes) and are not still live on another interface.
+pub fn DnsCache.expired_subtype_ptrs(c: DnsCache, now_ns: u64) -> Set<(str, str)> {
+    let expired: Set<(str, str)> = Set.new()
+    c.ptr.for_each { name, recs =>
+        let (primary_type, sub_opt) = split_sub_domain(name)
+        if sub_opt is .None { return }
+        for r in recs {
+            if !r.record.is_expired(now_ns) || r.record.get_ttl() <= 1 {
+                continue
+            }
+            if r.record.ptr_alias() is .Some(alias) {
+                let on_other = for other in recs {
+                    if !other.record.is_expired(now_ns) {
+                        if other.record.ptr_alias() is .Some(oa) && oa == alias {
+                            break true
+                        }
+                    }
+                } else {
+                    false
+                }
+                if !on_other {
+                    let _ = expired.insert((primary_type.clone(), alias.to_owned()))
+                }
+            }
+        }
+    }
+    expired
+}
+
+pub fn DnsCache.get_ptr(c: DnsCache, ty_domain: str) -> Option<view Vec<DnsRecordIntf>> {
+    c.ptr.get_view(ty_domain)
+}
+
+pub fn DnsCache.has_live_ptr(c: DnsCache, name: str, instance: str, now_ns: u64) -> bool {
+    let .Some(recs) = c.ptr.get_view(name) else { return false }
+    for r in recs.view_of() {
+        if !r.record.expires_soon(now_ns) {
+            if r.record.ptr_alias() is .Some(alias) && alias == instance {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn DnsCache.get_srv(c: DnsCache, fullname: str) -> Option<view Vec<DnsRecordIntf>> {
+    c.srv.get_view(fullname)
+}
+
+pub fn DnsCache.get_txt(c: DnsCache, fullname: str) -> Option<view Vec<DnsRecordIntf>> {
+    c.txt.get_view(fullname)
+}
+
+pub fn DnsCache.get_addr(c: DnsCache, hostname: str) -> Option<view Vec<DnsRecordIntf>> {
+    c.addr.get_view(std.text.lower(hostname))
+}
+
+/// Returns all instance fullnames whose first SRV record points to `host`.
+pub fn DnsCache.get_instances_on_host(c: DnsCache, host: str) -> Vec<str> {
+    let out: Vec<str> = []
+    c.srv.for_each { instance, srv_list =>
+        if !srv_list.is_empty() {
+            if srv_list[0].record.srv_host() is .Some(h) && h == host {
+                out.push(instance.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Returns a map from exact-case record hostname -> set of `ScopedIp`s for `host`.
+pub fn DnsCache.get_addresses_for_host(c: DnsCache, host: str) -> Map<str, Set<ScopedIp>> {
+    let result: Map<str, Set<ScopedIp>> = Map.new()
+    let lower = std.text.lower(host)
+    let .Some(records) = c.addr.get_view(lower) else { return result }
+    for item in records.view_of() {
+        if item.record.address_scoped() is .Some(scoped) {
+            let rec_name = item.record.get_name().to_owned()
+            let set = result.remove(rec_name) ?? Set.new()
+            let _ = set.insert(move scoped)
+            result.insert(move rec_name, move set)
+        }
+    }
+    result
+}
+
+/// Returns `(name, rr_type)` queries needed to verify `instance` (RFC 6762 §10.4),
+/// optionally tightening expiration times to `expire_at_ns`.
+pub fn DnsCache.service_verify_queries(
+    mut c: DnsCache,
+    instance: str,
+    expire_at_ns: Option<u64>,
+) -> Vec<(str, RRType)> {
+    let query_vec: Vec<(str, RRType)> = []
+    let hosts_to_tighten: Vec<str> = []
+
+    let found = c.srv.modify(instance) { mut srv_vec =>
+        query_vec.push((instance.clone(), .SRV))
+        for item in mut srv_vec {
+            if expire_at_ns is .Some(exp) {
+                item.record.set_expire_sooner(exp)
+            }
+            if item.record.srv_host() is .Some(host) {
+                let h_owned = host.to_owned()
+                let q_a = (h_owned.clone(), RRType.A)
+                if !query_vec.contains(q_a) {
+                    query_vec.push(move q_a)
+                }
+                let q_aaaa = (h_owned.clone(), RRType.AAAA)
+                if !query_vec.contains(q_aaaa) {
+                    query_vec.push(move q_aaaa)
+                }
+                hosts_to_tighten.push(move h_owned)
+            }
+        }
+    }
+    if !found {
+        return []
+    }
+
+    if expire_at_ns is .Some(exp) {
+        for host in hosts_to_tighten {
+            let _ = c.addr.modify(std.text.lower(host)) { mut addrs =>
+                for addr in mut addrs {
+                    addr.record.set_expire_sooner(exp)
+                }
+            }
+        }
+    }
+
+    query_vec
+}
+
+/// Outcome of `DnsCache.add_or_update`.
+pub struct AddOrUpdateResult {
+    pub record: DnsRecord
+    pub is_new: bool
+}
+
+priv fn apply_cache_flush(
+    incoming: DnsRecord,
+    src_intf: InterfaceId,
+    mut existing: Vec<DnsRecordIntf>,
+    mut timers: Vec<u64>,
+    now_ns: u64,
+) {
+    let class = incoming.get_class()
+    let rtype = incoming.get_type()
+    let one_sec_after_now = sat_add_u64(now_ns, NS_PER_SEC)
+    for item in mut existing {
+        let should_flush = item.src_intf == src_intf
+            && class == item.record.get_class()
+            && rtype == item.record.get_type()
+            && now_ns > sat_add_u64(item.record.get_created(), NS_PER_SEC)
+            && item.record.get_expire_time() > one_sec_after_now
+        if should_flush {
+            item.record.set_expire(one_sec_after_now)
+            timers.push(one_sec_after_now)
+        }
+    }
+}
+
+priv fn upsert_in_bucket(
+    mut map: Map<str, Vec<DnsRecordIntf>>,
+    move key: str,
+    src_intf: InterfaceId,
+    move incoming: DnsRecord,
+    mut timers: Vec<u64>,
+    is_for_us: bool,
+    now_ns: u64,
+) -> Option<AddOrUpdateResult> {
+    let is_empty_existing = if map.get_view(key) is .Some(v) { v.is_empty() } else { true }
+    if is_empty_existing && !is_for_us {
+        return .None
+    }
+
+    let bucket = map.remove(key) ?? []
+    if incoming.get_cache_flush() {
+        apply_cache_flush(incoming, src_intf, mut bucket, mut timers, now_ns)
+    }
+
+    let match_idx: Option<u64> = .None
+    for i in 0..bucket.len() {
+        if bucket[i].src_intf == src_intf && bucket[i].record.matches(incoming) {
+            match_idx = .Some(i)
+            break
+        }
+    }
+
+    let res: AddOrUpdateResult = if match_idx is .Some(idx) {
+        bucket[idx].record.reset_ttl(incoming)
+        AddOrUpdateResult { record: bucket[idx].record.clone(), is_new: false }
+    } else {
+        let on_other_intf = for item in bucket {
+            if !item.record.expires_soon(now_ns) && item.record.matches(incoming) {
+                break true
+            }
+        } else {
+            false
+        }
+        let rec_clone = incoming.clone()
+        let entry = DnsRecordIntf { record: move incoming, src_intf: src_intf.clone() }
+        if on_other_intf {
+            bucket.push(move entry)
+            AddOrUpdateResult { record: move rec_clone, is_new: false }
+        } else {
+            // Insert at position 0 (the first live record is the active one).
+            let shifted: Vec<DnsRecordIntf> = Vec.with_capacity(bucket.len() + 1)
+            shifted.push(move entry)
+            shifted.append_move(move bucket)
+            bucket = move shifted
+            AddOrUpdateResult { record: move rec_clone, is_new: true }
+        }
+    }
+
+    map.insert(move key, move bucket)
+    .Some(move res)
+}
+
+/// Inserts a new record or refreshes an existing record's TTL in the cache.
+pub fn DnsCache.add_or_update(
+    mut c: DnsCache,
+    intf: MyIntf,
+    move incoming: DnsRecord,
+    mut timers: Vec<u64>,
+    is_for_us: bool,
+    now_ns: u64,
+) -> Option<AddOrUpdateResult> {
+    let entry_name = incoming.get_name().to_owned()
+    let src_intf = intf.interface_id()
+    match incoming.get_type() {
+        .PTR => upsert_in_bucket(mut c.ptr, move entry_name, src_intf, move incoming, mut timers, is_for_us, now_ns)
+        .SRV => upsert_in_bucket(mut c.srv, move entry_name, src_intf, move incoming, mut timers, is_for_us, now_ns)
+        .TXT => upsert_in_bucket(mut c.txt, move entry_name, src_intf, move incoming, mut timers, is_for_us, now_ns)
+        .A | .AAAA => {
+            let lower = std.text.lower(entry_name)
+            upsert_in_bucket(mut c.addr, move lower, src_intf, move incoming, mut timers, is_for_us, now_ns)
+        }
+        .NSEC => upsert_in_bucket(mut c.nsec, move entry_name, src_intf, move incoming, mut timers, is_for_us, now_ns)
+        _ => .None
+    }
+}
+
+priv fn remove_from_vec(mut bucket: Vec<DnsRecordIntf>, record: DnsRecord, if_index: u32) -> (bool, bool) {
+    let found = false
+    let on_other_intf = false
+    bucket.retain { item =>
+        if !item.record.matches(record) {
+            return true
+        }
+        if item.src_intf.index == if_index {
+            found = true
+            false
+        } else {
+            on_other_intf = true
+            true
+        }
+    }
+    (found, on_other_intf)
+}
+
+priv fn remove_from_bucket(
+    mut map: Map<str, Vec<DnsRecordIntf>>,
+    key: str,
+    record: DnsRecord,
+    if_index: u32,
+) -> bool {
+    let found = false
+    let on_other_intf = false
+    let _ = map.modify(key) { mut bucket =>
+        let (f, o) = remove_from_vec(mut bucket, record, if_index)
+        found = f
+        on_other_intf = o
+    }
+    found && !on_other_intf
+}
+
+/// Removes a record received on `if_index`. Returns true if removed and absent on all other interfaces.
+pub fn DnsCache.remove(mut c: DnsCache, record: DnsRecord, if_index: u32) -> bool {
+    let name = record.get_name().to_owned()
+    match record.get_type() {
+        .PTR => remove_from_bucket(mut c.ptr, name, record, if_index)
+        .SRV => remove_from_bucket(mut c.srv, name, record, if_index)
+        .TXT => remove_from_bucket(mut c.txt, name, record, if_index)
+        .A | .AAAA => remove_from_bucket(mut c.addr, std.text.lower(name), record, if_index)
+        _ => false
+    }
+}
+
+/// Ages every cached record by `elapsed_ns` (used after system sleep).
+pub fn DnsCache.age_records(mut c: DnsCache, elapsed_ns: u64) {
+    c.ptr.for_each_mut { _, mut recs => for r in mut recs { r.record.age_by(elapsed_ns) } }
+    c.srv.for_each_mut { _, mut recs => for r in mut recs { r.record.age_by(elapsed_ns) } }
+    c.txt.for_each_mut { _, mut recs => for r in mut recs { r.record.age_by(elapsed_ns) } }
+    c.addr.for_each_mut { _, mut recs => for r in mut recs { r.record.age_by(elapsed_ns) } }
+    c.nsec.for_each_mut { _, mut recs => for r in mut recs { r.record.age_by(elapsed_ns) } }
+}
+
+priv fn evict_expired_addr_vec(mut recs: Vec<DnsRecordIntf>, now_ns: u64, mut removed: Map<str, Set<ScopedIp>>) {
+    recs.retain { item =>
+        let expired = item.record.is_expired(now_ns)
+        if expired {
+            if item.record.address_scoped() is .Some(scoped) {
+                let rec_name = item.record.get_name().to_owned()
+                let set = removed.remove(rec_name) ?? Set.new()
+                let _ = set.insert(move scoped)
+                removed.insert(move rec_name, move set)
+            }
+        }
+        !expired
+    }
+}
+
+/// Evicts expired A/AAAA records and returns a map of exact-case hostname -> removed addresses.
+pub fn DnsCache.evict_expired_addr(mut c: DnsCache, now_ns: u64) -> Map<str, Set<ScopedIp>> {
+    let removed: Map<str, Set<ScopedIp>> = Map.new()
+    c.addr.for_each_mut { _, mut recs => evict_expired_addr_vec(mut recs, now_ns, mut removed) }
+    c.addr.retain { _, recs => !recs.is_empty() }
+    removed
+}
+
+priv fn evict_expired_records(mut records: Vec<DnsRecordIntf>, now_ns: u64) -> bool {
+    let next_live: Option<u64> = .None
+    for i in 0..records.len() {
+        if !records[i].record.expires_soon(now_ns) {
+            next_live = .Some(i)
+            break
+        }
+    }
+    let changed = false
+    if next_live is .Some(next_idx) {
+        for i in 0..next_idx {
+            if records[i].record.is_expired(now_ns) && !records[i].record.matches(records[next_idx].record) {
+                changed = true
+                break
+            }
+        }
+    }
+    records.retain { r => !r.record.is_expired(now_ns) }
+    changed
+}
+
+/// Evicts expired PTR, SRV, and TXT records across all service types.
+pub fn DnsCache.evict_expired_services(mut c: DnsCache, now_ns: u64) -> RemovalResult {
+    let removed_instances: Map<str, Set<str>> = Map.new()
+    let modified_instances: Set<str> = Set.new()
+
+    let ptr_keys = c.ptr.keys()
+    for ty_domain in ptr_keys {
+        let .Some(ptr_records) = c.ptr.remove(ty_domain) else { continue }
+
+        for ptr in ptr_records {
+            if ptr.record.ptr_alias() is .Some(inst_view) {
+                let instance_name = inst_view.to_owned()
+                if c.srv.remove(instance_name) is .Some(srv_recs) {
+                    if evict_expired_records(mut srv_recs, now_ns) {
+                        let _ = modified_instances.insert(instance_name.clone())
+                    }
+                    if srv_recs.is_empty() {
+                        let set = removed_instances.remove(ty_domain) ?? Set.new()
+                        let _ = set.insert(instance_name.clone())
+                        removed_instances.insert(ty_domain.clone(), move set)
+                    } else {
+                        c.srv.insert(instance_name.clone(), move srv_recs)
+                    }
+                }
+                if c.txt.remove(instance_name) is .Some(txt_recs) {
+                    if evict_expired_records(mut txt_recs, now_ns) {
+                        let _ = modified_instances.insert(instance_name.clone())
+                    }
+                    if !txt_recs.is_empty() {
+                        c.txt.insert(instance_name.clone(), move txt_recs)
+                    }
+                }
+            }
+        }
+
+        let expired_instances: Set<str> = Set.new()
+        ptr_records.retain { item =>
+            let expired = item.record.is_expired(now_ns)
+            if expired {
+                if item.record.ptr_alias() is .Some(inst) {
+                    let _ = expired_instances.insert(inst.to_owned())
+                }
+            }
+            !expired
+        }
+
+        if !expired_instances.is_empty() {
+            for item in ptr_records {
+                if item.record.ptr_alias() is .Some(inst) {
+                    let _ = expired_instances.remove(inst.to_owned())
+                }
+            }
+        }
+        if !expired_instances.is_empty() {
+            let set = removed_instances.remove(ty_domain) ?? Set.new()
+            for inst in expired_instances.items_view() {
+                let _ = set.insert(inst.clone())
+            }
+            removed_instances.insert(ty_domain.clone(), move set)
+        }
+
+        if !ptr_records.is_empty() {
+            c.ptr.insert(ty_domain.clone(), move ptr_records)
+        }
+    }
+
+    modified_instances.retain { inst => c.srv.contains(inst) }
+    RemovalResult { removed_instances: move removed_instances, modified_instances: move modified_instances }
+}
+
+/// Removes all PTR, SRV, TXT records for `ty_domain`, plus unreferenced ADDR records.
+pub fn DnsCache.remove_service_type(mut c: DnsCache, ty_domain: str) {
+    let .Some(ptr_records) = c.ptr.remove(ty_domain) else { return }
+    let hosts: Set<str> = Set.new()
+
+    for ptr in ptr_records {
+        if ptr.record.ptr_alias() is .Some(inst_view) {
+            let inst = inst_view.to_owned()
+            if c.srv.remove(inst) is .Some(srv_recs) {
+                for srv in srv_recs {
+                    if srv.record.srv_host() is .Some(h) {
+                        let _ = hosts.insert(std.text.lower(h.to_owned()))
+                    }
+                }
+            }
+            let _ = c.txt.remove(inst)
+        }
+    }
+
+    for host in hosts.items_view() {
+        let referenced = false
+        c.srv.for_each { _, srv_recs =>
+            for srv in srv_recs {
+                if srv.record.srv_host() is .Some(h) && std.text.lower(h.to_owned()) == host {
+                    referenced = true
+                }
+            }
+        }
+        if !referenced {
+            let _ = c.addr.remove(host)
+        }
+    }
+}
+
+/// Checks PTR records for `ty_domain` due for refresh; returns updated refresh timers.
+pub fn DnsCache.refresh_due_ptr(mut c: DnsCache, ty_domain: str, now_ns: u64) -> Set<u64> {
+    let timers: Set<u64> = Set.new()
+    let _ = c.ptr.modify(ty_domain) { mut recs =>
+        for r in mut recs {
+            if r.record.updated_refresh_time(now_ns) is .Some(t) {
+                let _ = timers.insert(t)
+            }
+        }
+    }
+    timers
+}
+
+/// Returns `(Map<instance, Vec<RRType>>, Set<timer_ns>)` for SRV/TXT records due for refresh.
+pub fn DnsCache.refresh_due_srv_txt(
+    mut c: DnsCache,
+    ty_domain: str,
+    now_ns: u64,
+) -> (Map<str, Vec<RRType>>, Set<u64>) {
+    let instances: Vec<str> = []
+    if c.ptr.get_view(ty_domain) is .Some(recs) {
+        for r in recs.view_of() {
+            if !r.record.is_expired(now_ns) {
+                if r.record.ptr_alias() is .Some(alias) {
+                    instances.push(alias.to_owned())
+                }
+            }
+        }
+    }
+
+    let refresh_due: Map<str, Vec<RRType>> = Map.new()
+    let new_timers: Set<u64> = Set.new()
+
+    for inst in instances {
+        let srv_timers: Set<u64> = Set.new()
+        let _ = c.srv.modify(inst) { mut recs =>
+            for r in mut recs {
+                if r.record.updated_refresh_time(now_ns) is .Some(t) {
+                    let _ = srv_timers.insert(t)
+                }
+            }
+        }
+        if !srv_timers.is_empty() {
+            let list = refresh_due.remove(inst) ?? []
+            list.push(.SRV)
+            refresh_due.insert(inst.clone(), move list)
+            for t in srv_timers.items_view() {
+                let _ = new_timers.insert(t)
+            }
+        }
+
+        let txt_timers: Set<u64> = Set.new()
+        let _ = c.txt.modify(inst) { mut recs =>
+            for r in mut recs {
+                if r.record.updated_refresh_time(now_ns) is .Some(t) {
+                    let _ = txt_timers.insert(t)
+                }
+            }
+        }
+        if !txt_timers.is_empty() {
+            let list = refresh_due.remove(inst) ?? []
+            list.push(.TXT)
+            refresh_due.insert(inst.clone(), move list)
+            for t in txt_timers.items_view() {
+                let _ = new_timers.insert(t)
+            }
+        }
+    }
+
+    (move refresh_due, move new_timers)
+}
+
+/// Returns `(Set<hostname>, Set<timer_ns>)` for A/AAAA records due for refresh under `ty_domain`.
+pub fn DnsCache.refresh_due_hosts(
+    mut c: DnsCache,
+    ty_domain: str,
+    now_ns: u64,
+) -> (Set<str>, Set<u64>) {
+    let instances: Vec<str> = []
+    if c.ptr.get_view(ty_domain) is .Some(recs) {
+        for r in recs.view_of() {
+            if !r.record.is_expired(now_ns) {
+                if r.record.ptr_alias() is .Some(alias) {
+                    instances.push(alias.to_owned())
+                }
+            }
+        }
+    }
+
+    let hostnames: Set<str> = Set.new()
+    for inst in instances {
+        if c.srv.get_view(inst) is .Some(recs) {
+            for r in recs.view_of() {
+                if r.record.srv_host() is .Some(h) {
+                    let _ = hostnames.insert(h.to_owned())
+                }
+            }
+        }
+    }
+
+    let refresh_due: Set<str> = Set.new()
+    let new_timers: Set<u64> = Set.new()
+    for hostname in hostnames.items_view() {
+        let addr_timers: Set<u64> = Set.new()
+        let _ = c.addr.modify(std.text.lower(hostname)) { mut recs =>
+            for r in mut recs {
+                if r.record.updated_refresh_time(now_ns) is .Some(t) {
+                    let _ = addr_timers.insert(t)
+                }
+            }
+        }
+        if !addr_timers.is_empty() {
+            let _ = refresh_due.insert(hostname.clone())
+            for t in addr_timers.items_view() {
+                let _ = new_timers.insert(t)
+            }
+        }
+    }
+    (move refresh_due, move new_timers)
+}
+
+/// Returns `(hostname, ScopedIp)` pairs due for refresh for an active hostname resolution.
+pub fn DnsCache.refresh_due_hostname_resolutions(
+    mut c: DnsCache,
+    hostname: str,
+    now_ns: u64,
+) -> Set<(str, ScopedIp)> {
+    let out: Set<(str, ScopedIp)> = Set.new()
+    let lower = std.text.lower(hostname)
+    let _ = c.addr.modify(lower) { mut recs =>
+        for item in mut recs {
+            if item.record.is_expired(now_ns) || !item.record.refresh_due(now_ns) {
+                continue
+            }
+            item.record.refresh_no_more()
+            if item.record.address_scoped() is .Some(scoped) {
+                let _ = out.insert((hostname.clone(), move scoped))
+            }
+        }
+    }
+    out
+}
+
+/// Returns Known-Answer records for `(name, qtype)` per RFC 6762 §7.1.
+pub fn DnsCache.get_known_answers(
+    c: DnsCache,
+    name: str,
+    qtype: RRType,
+    now_ns: u64,
+) -> Vec<DnsRecord> {
+    let recs_opt: Option<view Vec<DnsRecordIntf>> = match qtype {
+        .PTR => c.get_ptr(name)
+        .SRV => c.get_srv(name)
+        .A | .AAAA => c.get_addr(name)
+        .TXT => c.get_txt(name)
+        _ => .None
+    }
+    let .Some(records) = recs_opt else { return [] }
+
+    let stale: Set<str> = Set.new()
+    for r in records.view_of() {
+        if r.record.halflife_passed(now_ns) {
+            if r.record.ptr_alias() is .Some(a) {
+                let _ = stale.insert(a.to_owned())
+            }
+        }
+    }
+
+    let seen: Set<str> = Set.new()
+    let out: Vec<DnsRecord> = []
+    for r in records.view_of() {
+        if r.record.is_unique() || r.record.halflife_passed(now_ns) {
+            continue
+        }
+        if r.record.ptr_alias() is .Some(a) {
+            let alias = a.to_owned()
+            if stale.contains(alias) || !seen.insert(move alias) {
+                continue
+            }
+        }
+        out.push(r.record.clone())
+    }
+    out
+}
+
+priv fn retain_not_disabled_intf(mut recs: Vec<DnsRecordIntf>, disabled_if_index: u32, ip_type: IpType) {
+    recs.retain { item =>
+        if item.record.data is .Address { interface_id, .. } {
+            if interface_id.index == disabled_if_index {
+                let ty = item.record.get_type()
+                let matches_ver = (ty == .A && ip_type.contains(IP_TYPE_V4))
+                    || (ty == .AAAA && ip_type.contains(IP_TYPE_V6))
+                if matches_ver {
+                    return false
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Removes cached address records belonging to a disabled interface filtered by `ip_type`.
+pub fn DnsCache.remove_addrs_on_disabled_intf(
+    mut c: DnsCache,
+    disabled_if_index: u32,
+    ip_type: IpType,
+) {
+    c.addr.for_each_mut { _, mut recs => retain_not_disabled_intf(mut recs, disabled_if_index, ip_type) }
+    c.addr.retain { _, recs => !recs.is_empty() }
+}
+
+priv fn retain_other_intf(mut recs: Vec<DnsRecordIntf>, intf_id: InterfaceId) -> bool {
+    let before = recs.len()
+    recs.retain { r => r.src_intf != intf_id }
+    recs.len() != before
+}
+
+priv fn remove_ptr_on_intf(mut recs: Vec<DnsRecordIntf>, intf_id: InterfaceId) -> Set<str> {
+    let instances_on_intf: Set<str> = Set.new()
+    recs.retain { r =>
+        if r.src_intf == intf_id {
+            if r.record.ptr_alias() is .Some(a) {
+                let _ = instances_on_intf.insert(a.to_owned())
+            }
+            false
+        } else {
+            true
+        }
+    }
+    instances_on_intf
+}
+
+/// Removes all cached records received on `intf_id`, reporting fully removed and modified instances.
+pub fn DnsCache.remove_records_on_intf(mut c: DnsCache, intf_id: InterfaceId) -> RemovalResult {
+    let removed_instances: Map<str, Set<str>> = Map.new()
+    let modified_instances: Set<str> = Set.new()
+    let all_removed: Set<str> = Set.new()
+
+    c.ptr.for_each_mut { name, mut recs =>
+        let instances_on_intf = remove_ptr_on_intf(mut recs, intf_id)
+        for inst in instances_on_intf.items_view() {
+            let still_present = for r in recs {
+                if r.record.ptr_alias() is .Some(a) && a == inst { break true }
+            } else {
+                false
+            }
+            if !still_present {
+                let _ = all_removed.insert(inst.clone())
+                let set = removed_instances.remove(name) ?? Set.new()
+                let _ = set.insert(inst.clone())
+                removed_instances.insert(name.clone(), move set)
+            }
+        }
+    }
+    c.ptr.retain { _, recs => !recs.is_empty() }
+
+    c.srv.retain { inst, _ => !all_removed.contains(inst) }
+    c.txt.retain { inst, _ => !all_removed.contains(inst) }
+
+    c.srv.for_each_mut { inst, mut recs =>
+        if retain_other_intf(mut recs, intf_id) {
+            let _ = modified_instances.insert(inst.clone())
+        }
+    }
+    c.srv.retain { _, recs => !recs.is_empty() }
+
+    c.txt.for_each_mut { inst, mut recs =>
+        if retain_other_intf(mut recs, intf_id) {
+            let _ = modified_instances.insert(inst.clone())
+        }
+    }
+    c.txt.retain { _, recs => !recs.is_empty() }
+
+    let affected_hosts: Set<str> = Set.new()
+    c.addr.for_each_mut { host, mut recs =>
+        if retain_other_intf(mut recs, intf_id) {
+            let _ = affected_hosts.insert(host.clone())
+        }
+    }
+    c.addr.retain { _, recs => !recs.is_empty() }
+
+    if !affected_hosts.is_empty() {
+        c.srv.for_each { inst, recs =>
+            for srv in recs {
+                if srv.record.srv_host() is .Some(h) {
+                    if affected_hosts.contains(std.text.lower(h.to_owned())) {
+                        let _ = modified_instances.insert(inst.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    c.nsec.for_each_mut { _, mut recs =>
+        let _ = retain_other_intf(mut recs, intf_id)
+    }
+    c.nsec.retain { _, recs => !recs.is_empty() }
+
+    RemovalResult { removed_instances: move removed_instances, modified_instances: move modified_instances }
+}

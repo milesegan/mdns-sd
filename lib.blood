@@ -1,0 +1,17 @@
+namespace mdns_sd
+
+/// Multicast DNS-SD (Service Discovery) library for Blood, ported from `keepsimple1/mdns-sd`.
+///
+/// Implements RFC 6762 (mDNS), RFC 6763 (DNS-SD), and RFC 1035 (DNS wire format):
+/// - `ServiceDaemon` and `DaemonRunner` (including scoped `ServiceDaemon.with_daemon` /
+///   `ServiceDaemon.with_port`) for publishing, browsing, hostname resolution, probing,
+///   tiebreaking, conflict resolution, known-answer suppression, legacy unicast responses,
+///   and NSEC negative responses.
+/// - `ServiceInfo`, `ResolvedService`, `TxtProperties`, `TxtProperty`
+/// - `DnsIncoming`, `DnsOutgoing`, `DnsOutPacket`, `DnsRecord`, `DnsCache`, `DnsRegistry`
+pub bundle MdnsHost = {
+    MdnsNet.Live,
+    std.sys.Poll.Live,
+    std.sys.Clock.Live,
+    std.sys.Random.Live
+}

@@ -1,0 +1,389 @@
+namespace mdns_sd
+
+/// An IP address, either IPv4 or IPv6.
+@derive(Copy, Eq, Ord, Hash)
+pub enum IpAddr {
+    V4(std.sys.Ipv4Addr)
+    V6(std.sys.Ipv6Addr)
+}
+
+impl std.Show for IpAddr {
+    fn show(x: IpAddr, mut out: str) {
+        out.push(x.text())
+    }
+}
+
+pub fn IpAddr.v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+    .V4(std.sys.Ipv4Addr.from_octets([a, b, c, d]))
+}
+
+pub fn IpAddr.v6(octets: [u8; 16]) -> IpAddr {
+    .V6(std.sys.Ipv6Addr.from_octets(octets))
+}
+
+pub fn IpAddr.parse(s: str) -> IpAddr fails { Error } {
+    let trimmed = s.trim()
+    let v4 = try { std.sys.Ipv4Addr.parse(trimmed)? }
+    if v4 is .Ok(ip) {
+        return .V4(ip)
+    }
+    let v6 = try { std.sys.Ipv6Addr.parse(trimmed)? }
+    if v6 is .Ok(ip) {
+        return .V6(ip)
+    }
+    fail .ParseIpAddr("invalid IP address syntax: '$trimmed'")
+}
+
+pub fn IpAddr.text(ip: IpAddr) -> str {
+    match ip {
+        .V4(v4) => v4.text()
+        .V6(v6) => v6.text()
+    }
+}
+
+pub fn IpAddr.is_ipv4(ip: IpAddr) -> bool {
+    ip is .V4(_)
+}
+
+pub fn IpAddr.is_ipv6(ip: IpAddr) -> bool {
+    ip is .V6(_)
+}
+
+pub fn IpAddr.is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        .V4(v4) => ipv4_is_loopback(v4)
+        .V6(v6) => ipv6_is_loopback(v6)
+    }
+}
+
+pub fn IpAddr.is_link_local(ip: IpAddr) -> bool {
+    match ip {
+        .V4(v4) => ipv4_is_link_local(v4)
+        .V6(v6) => is_unicast_link_local(v6)
+    }
+}
+
+pub fn ipv4_is_loopback(v4: std.sys.Ipv4Addr) -> bool {
+    (v4.bits() >> 24) == 127
+}
+
+pub fn ipv4_is_link_local(v4: std.sys.Ipv4Addr) -> bool {
+    (v4.bits() >> 16) == 0xA9FE
+}
+
+pub fn ipv6_is_loopback(v6: std.sys.Ipv6Addr) -> bool {
+    v6 == std.sys.Ipv6Addr.LOCALHOST
+}
+
+/// Returns true if `addr` is a unicast link-local IPv6 address (`fe80::/10`).
+pub fn is_unicast_link_local(addr: std.sys.Ipv6Addr) -> bool {
+    let octs = addr.octets()
+    let seg0: u16 = (octs[0].to_u16() << 8) | octs[1].to_u16()
+    (seg0 & 0xFFC0) == 0xFE80
+}
+
+/// Parse one or more comma-separated IP addresses (empty string yields an empty set).
+pub fn parse_ip_addrs(spec: str) -> Set<IpAddr> fails { Error } {
+    let addrs: Set<IpAddr> = Set.new()
+    if spec.is_empty() {
+        return addrs
+    }
+    let parts = spec.split(",")
+    for part in parts {
+        let ip = IpAddr.parse(part)?
+        let _ = addrs.insert(ip)
+    }
+    addrs
+}
+
+/// Parse a slice of IP address strings into a set.
+pub fn parse_ip_addr_list(specs: [str]) -> Set<IpAddr> fails { Error } {
+    let addrs: Set<IpAddr> = Set.new()
+    for spec in specs {
+        let parsed = parse_ip_addrs(spec)?
+        for ip in parsed.items_view() {
+            let _ = addrs.insert(ip)
+        }
+    }
+    addrs
+}
+
+/// Represents a network interface identifier defined by the OS.
+@derive(Eq, Ord, Hash, Default)
+pub struct InterfaceId {
+    /// Interface name, e.g. "en0", "wlan0", etc.
+    pub name: str = ""
+
+    /// Interface index assigned by the OS, e.g. 1, 2, etc.
+    pub index: u32 = 0
+}
+
+impl std.Show for InterfaceId {
+    fn show(x: InterfaceId, mut out: str) {
+        out.push("${x.index}('${x.name}')")
+    }
+}
+
+/// An IPv4 address with interface identifiers indicating which interfaces discovered it.
+@derive(Eq, Hash)
+pub struct ScopedIpV4 {
+    pub addr: std.sys.Ipv4Addr
+    /// The interfaces this address was discovered on.
+    pub interface_ids: Vec<InterfaceId>
+}
+
+pub fn ScopedIpV4.new(addr: std.sys.Ipv4Addr, move interface_id: InterfaceId) -> ScopedIpV4 {
+    let ids: Vec<InterfaceId> = []
+    ids.push(move interface_id)
+    ScopedIpV4 { addr, interface_ids: move ids }
+}
+
+pub fn ScopedIpV4.addr(s: ScopedIpV4) -> std.sys.Ipv4Addr {
+    s.addr
+}
+
+pub fn ScopedIpV4.interface_ids(s: ScopedIpV4) -> [InterfaceId] {
+    s.interface_ids.view_of()
+}
+
+pub fn ScopedIpV4.add_interface_id(mut s: ScopedIpV4, move id: InterfaceId) {
+    if !s.interface_ids.contains(id) {
+        s.interface_ids.push(move id)
+    }
+}
+
+/// An IPv6 address with `scope_id` (interface identifier).
+@derive(Eq, Hash)
+pub struct ScopedIpV6 {
+    pub addr: std.sys.Ipv6Addr
+    pub scope_id: InterfaceId
+}
+
+pub fn ScopedIpV6.new(addr: std.sys.Ipv6Addr, move scope_id: InterfaceId) -> ScopedIpV6 {
+    ScopedIpV6 { addr, scope_id: move scope_id }
+}
+
+pub fn ScopedIpV6.addr(s: ScopedIpV6) -> std.sys.Ipv6Addr {
+    s.addr
+}
+
+pub fn ScopedIpV6.scope_id(s: ScopedIpV6) -> view InterfaceId {
+    s.scope_id
+}
+
+/// An IP address, either IPv4 or IPv6, that carries interface scope information.
+@derive(Eq, Hash)
+pub enum ScopedIp {
+    V4(ScopedIpV4)
+    V6(ScopedIpV6)
+}
+
+pub fn ScopedIp.from_ip(ip: IpAddr) -> ScopedIp {
+    match ip {
+        .V4(v4) => .V4(ScopedIpV4 { addr: v4, interface_ids: [] })
+        .V6(v6) => .V6(ScopedIpV6 { addr: v6, scope_id: InterfaceId {} })
+    }
+}
+
+pub fn ScopedIp.from_ip_and_intf(ip: IpAddr, move intf_id: InterfaceId) -> ScopedIp {
+    match ip {
+        .V4(v4) => .V4(ScopedIpV4.new(v4, move intf_id))
+        .V6(v6) => .V6(ScopedIpV6.new(v6, move intf_id))
+    }
+}
+
+pub fn ScopedIp.to_ip_addr(s: ScopedIp) -> IpAddr {
+    match s {
+        .V4(v4) => .V4(v4.addr)
+        .V6(v6) => .V6(v6.addr)
+    }
+}
+
+pub fn ScopedIp.is_ipv4(s: ScopedIp) -> bool {
+    s is .V4(_)
+}
+
+pub fn ScopedIp.is_ipv6(s: ScopedIp) -> bool {
+    s is .V6(_)
+}
+
+pub fn ScopedIp.is_loopback(s: ScopedIp) -> bool {
+    s.to_ip_addr().is_loopback()
+}
+
+pub fn ScopedIp.text(s: ScopedIp) -> str {
+    match s {
+        .V4(v4) => v4.addr.text()
+        .V6(v6) => {
+            if v6.scope_id.index != 0 && is_unicast_link_local(v6.addr) {
+                "${v6.addr.text()}%${v6.scope_id.name}"
+            } else {
+                v6.addr.text()
+            }
+        }
+    }
+}
+
+impl std.Show for ScopedIp {
+    fn show(x: ScopedIp, mut out: str) {
+        out.push(x.text())
+    }
+}
+
+/// An address + netmask assigned to a local network interface.
+@derive(Copy, Eq, Ord, Hash)
+pub enum IfAddr {
+    V4 { ip: std.sys.Ipv4Addr, netmask: std.sys.Ipv4Addr }
+    V6 { ip: std.sys.Ipv6Addr, netmask: std.sys.Ipv6Addr }
+}
+
+pub fn IfAddr.ip(a: IfAddr) -> IpAddr {
+    match a {
+        .V4 { ip, .. } => .V4(ip)
+        .V6 { ip, .. } => .V6(ip)
+    }
+}
+
+pub fn IfAddr.is_ipv4(a: IfAddr) -> bool {
+    a is .V4 { .. }
+}
+
+pub fn IfAddr.is_ipv6(a: IfAddr) -> bool {
+    a is .V6 { .. }
+}
+
+/// One OS network interface address entry (analogous to `if_addrs::Interface`).
+@derive(Eq, Hash)
+pub struct NetInterface {
+    pub name: str
+    pub index: u32
+    pub addr: IfAddr
+    pub is_loopback: bool
+    pub is_oper_up: bool = true
+    pub is_p2p: bool = false
+}
+
+pub fn NetInterface.ip(i: NetInterface) -> IpAddr {
+    i.addr.ip()
+}
+
+pub fn NetInterface.interface_id(i: NetInterface) -> InterfaceId {
+    InterfaceId { name: i.name.clone(), index: i.index }
+}
+
+/// Returns true if `addr` is in the same subnet as `if_addr`.
+pub fn valid_ip_on_intf(addr: IpAddr, if_addr: IfAddr) -> bool {
+    match addr {
+        .V4(v4) => {
+            if if_addr is .V4 { ip, netmask } {
+                let mask = netmask.bits()
+                (ip.bits() & mask) == (v4.bits() & mask)
+            } else {
+                false
+            }
+        }
+        .V6(v6) => {
+            if if_addr is .V6 { ip, netmask } {
+                let a_octs = v6.octets()
+                let i_octs = ip.octets()
+                let m_octs = netmask.octets()
+                for idx in 0..16 {
+                    if (a_octs[idx] & m_octs[idx]) != (i_octs[idx] & m_octs[idx]) {
+                        return false
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Represents an active network interface tracked by the daemon.
+pub struct MyIntf {
+    /// Interface name.
+    pub name: str
+    /// Unique OS interface index (used by IPv6 scope_id).
+    pub index: u32
+    /// All enabled addresses on this interface.
+    pub addrs: Set<IfAddr>
+    /// Max byte size of an outgoing IPv4 packet on this interface.
+    pub max_packet_size_v4: u64
+    /// Max byte size of an outgoing IPv6 packet on this interface.
+    pub max_packet_size_v6: u64
+}
+
+pub fn MyIntf.interface_id(m: MyIntf) -> InterfaceId {
+    InterfaceId { name: m.name.clone(), index: m.index }
+}
+
+pub fn MyIntf.next_ifaddr_v4(m: MyIntf) -> Option<IfAddr> {
+    for a in m.addrs.items_view() {
+        if a.is_ipv4() {
+            return .Some(a)
+        }
+    }
+    .None
+}
+
+pub fn MyIntf.next_ifaddr_v6(m: MyIntf) -> Option<IfAddr> {
+    for a in m.addrs.items_view() {
+        if a.is_ipv6() {
+            return .Some(a)
+        }
+    }
+    .None
+}
+
+pub fn MyIntf.max_packet_size(m: MyIntf, is_ipv4: bool) -> u64 {
+    if is_ipv4 { m.max_packet_size_v4 } else { m.max_packet_size_v6 }
+}
+
+/// Specify kinds of interfaces used to enable/disable or configure interfaces.
+@derive(Eq)
+pub enum IfKind {
+    /// All interfaces.
+    All
+    /// All IPv4 interfaces.
+    IPv4
+    /// All IPv6 interfaces.
+    IPv6
+    /// By interface name, e.g. "en0".
+    Name(str)
+    /// By IP address (identifies the interface carrying that address).
+    Addr(IpAddr)
+    /// 127.0.0.1 / 127.0.0.0/8 loopback interfaces.
+    LoopbackV4
+    /// ::1/128 loopback interfaces.
+    LoopbackV6
+    /// By interface index, IPv4 only.
+    IndexV4(u32)
+    /// By interface index, IPv6 only.
+    IndexV6(u32)
+    /// Interfaces whose name starts with the given prefix.
+    NamePrefix(str)
+    /// Interfaces whose name does NOT start with the given prefix.
+    NotNamePrefix(str)
+}
+
+pub fn IfKind.matches(k: IfKind, intf: NetInterface) -> bool {
+    match k {
+        .All => true
+        .IPv4 => intf.ip().is_ipv4()
+        .IPv6 => intf.ip().is_ipv6()
+        .Name(n) => n == intf.name
+        .Addr(a) => a == intf.ip()
+        .LoopbackV4 => intf.is_loopback && intf.ip().is_ipv4()
+        .LoopbackV6 => intf.is_loopback && intf.ip().is_ipv6()
+        .IndexV4(idx) => intf.index == idx && intf.ip().is_ipv4()
+        .IndexV6(idx) => intf.index == idx && intf.ip().is_ipv6()
+        .NamePrefix(prefix) => intf.name.starts_with(prefix)
+        .NotNamePrefix(prefix) => !intf.name.starts_with(prefix)
+    }
+}
+
+/// Checks if an interface name indicates an Apple peer-to-peer interface.
+pub fn is_apple_p2p_by_name(name: str) -> bool {
+    name.starts_with("awdl") || name.starts_with("llw")
+}

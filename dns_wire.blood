@@ -1,0 +1,985 @@
+namespace mdns_sd
+
+/// Why a question or a record could not be written into a packet.
+@derive(Copy, Eq, Show)
+pub enum WriteError {
+    /// A label in a name is longer than `MAX_LABEL_BYTES` (63 bytes).
+    NameTooLong
+    /// The packet would exceed its max size with this item.
+    PacketFull
+}
+
+@derive(Copy, Eq)
+priv enum Section {
+    Question
+    Answer
+    Authority
+    Additional
+}
+
+/// Splits a DNS name into its escaped label slices per RFC 6763 §4.3:
+/// an unescaped `.` separates labels while `\.` and `\\` stay inside a label.
+pub fn split_escaped_labels(name: str) -> Vec<str> {
+    let labels: Vec<str> = []
+    let len = name.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    let escaped = false
+    while i < len {
+        let b = name.byte(i)
+        if escaped {
+            escaped = false
+            i += 1
+            continue
+        }
+        if b == '\\' {
+            escaped = true
+            i += 1
+        } else if b == '.' {
+            labels.push(name[start..i].clone())
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    labels.push(name[start..len].clone())
+    labels
+}
+
+/// Splits `fullname` at the first unescaped dot per RFC 6763 §4.3.
+/// Returns `(first_label_escaped, rest_starting_with_dot_or_empty)`.
+pub fn split_first_label(fullname: str) -> (str, str) {
+    let len = fullname.len()
+    let i: u64 = 0
+    let escaped = false
+    while i < len {
+        let b = fullname.byte(i)
+        if escaped {
+            escaped = false
+            i += 1
+            continue
+        }
+        if b == '\\' {
+            escaped = true
+            i += 1
+        } else if b == '.' {
+            return (fullname[0..i].clone(), fullname[i..len].clone())
+        } else {
+            i += 1
+        }
+    }
+    (fullname.clone(), "")
+}
+
+/// Unescapes one label per RFC 6763 §4.3: `\.` -> `.` and `\\` -> `\`.
+/// A backslash before any other character (or at end) stays literal.
+pub fn unescape_label(label: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(label.len())
+    let len = label.len()
+    let i: u64 = 0
+    while i < len {
+        let cur = label.byte(i)
+        if cur == '\\' && i + 1 < len {
+            let nxt = label.byte(i + 1)
+            if nxt == '.' || nxt == '\\' {
+                b.push_byte(nxt)
+                i += 2
+                continue
+            }
+        }
+        b.push_byte(cur)
+        i += 1
+    }
+    b.to_str() ?? label.clone()
+}
+
+/// Returns the wire length in bytes of an escaped label after resolving `\.` and `\\`.
+pub fn escaped_label_wire_len(label: str) -> u64 {
+    let wire_len: u64 = 0
+    let len = label.len()
+    let i: u64 = 0
+    while i < len {
+        let cur = label.byte(i)
+        if cur == '\\' && i + 1 < len {
+            let nxt = label.byte(i + 1)
+            if nxt == '.' || nxt == '\\' {
+                wire_len += 1
+                i += 2
+                continue
+            }
+        }
+        wire_len += 1
+        i += 1
+    }
+    wire_len
+}
+
+/// Truncates `label` so its wire length is at most `max_wire_len` bytes,
+/// keeping `\.`/`\\` escape pairs and UTF-8 scalar values intact.
+pub fn truncate_label_to_wire_len(label: str, max_wire_len: u64) -> str {
+    let wire_len: u64 = 0
+    let end: u64 = 0
+    let len = label.len()
+    let i: u64 = 0
+    while i < len {
+        let dec = std.text.decode_char(label, i)
+        let ch_len = dec.len
+        let is_bs = ch_len == 1 && label.byte(i) == '\\'
+        if is_bs {
+            if wire_len + 1 > max_wire_len {
+                break
+            }
+            wire_len += 1
+            if i + 1 < len {
+                let nxt = label.byte(i + 1)
+                if nxt == '.' || nxt == '\\' {
+                    end = i + 2
+                    i += 2
+                    continue
+                }
+            }
+            end = i + 1
+            i += 1
+        } else {
+            if wire_len + ch_len > max_wire_len {
+                break
+            }
+            wire_len += ch_len
+            end = i + ch_len
+            i += ch_len
+        }
+    }
+    label[0..end].clone()
+}
+
+/// Parses a DNS name (possibly with RFC 6763 `\.` and `\\` escapes) into
+/// unescaped non-empty labels.
+pub fn parse_escaped_name(name: str) -> Vec<str> {
+    let stripped: view str = if name.ends_with(".") {
+        name[0..name.len() - 1]
+    } else {
+        name[0..name.len()]
+    }
+    let raw = split_escaped_labels(stripped.to_owned())
+    let out: Vec<str> = []
+    for l in raw {
+        if !l.is_empty() {
+            out.push(unescape_label(l))
+        }
+    }
+    out
+}
+
+/// A single encoded outgoing DNS packet on the wire.
+pub struct DnsOutPacket {
+    pub data: Vec<u8>
+    /// Compression table: length-prefixed labels (without root 0) -> wire offset.
+    priv names: Map<Vec<u8>, u16>
+    pub max_size: u64
+    pub question_count: u16
+    pub answer_count: u16
+    pub auth_count: u16
+    pub addi_count: u16
+}
+
+pub fn DnsOutPacket.new(max_size: u64) -> DnsOutPacket {
+    DnsOutPacket {
+        data: Vec.zeroed_u8(MSG_HEADER_LEN),
+        names: Map.new(),
+        max_size,
+        question_count: 0,
+        answer_count: 0,
+        auth_count: 0,
+        addi_count: 0,
+    }
+}
+
+pub fn DnsOutPacket.size(p: DnsOutPacket) -> u64 {
+    p.data.len()
+}
+
+pub fn DnsOutPacket.as_bytes(p: DnsOutPacket) -> [u8] {
+    p.data.view_of()
+}
+
+pub fn DnsOutPacket.is_empty(p: DnsOutPacket) -> bool {
+    p.question_count == 0 && p.answer_count == 0 && p.auth_count == 0 && p.addi_count == 0
+}
+
+priv fn packet_bump(mut p: DnsOutPacket, section: Section) {
+    match section {
+        .Question => { p.question_count += 1 }
+        .Answer => { p.answer_count += 1 }
+        .Authority => { p.auth_count += 1 }
+        .Additional => { p.addi_count += 1 }
+    }
+}
+
+priv fn packet_rollback(mut p: DnsOutPacket, start_size: u64) {
+    p.data.truncate(start_size)
+    p.names.retain { _, offset => offset.to_u64() < start_size }
+}
+
+pub fn DnsOutPacket.write_byte(mut p: DnsOutPacket, v: u8) {
+    p.data.push_byte(v)
+}
+
+pub fn DnsOutPacket.write_bytes(mut p: DnsOutPacket, s: [u8]) {
+    p.data.push_bytes(s)
+}
+
+pub fn DnsOutPacket.write_short(mut p: DnsOutPacket, v: u16) {
+    p.data.push_u16_be(v)
+}
+
+pub fn DnsOutPacket.write_u32(mut p: DnsOutPacket, v: u32) {
+    p.data.push_u32_be(v)
+}
+
+pub fn DnsOutPacket.set_short_at(mut p: DnsOutPacket, index: u64, value: u16) {
+    p.data.put_u16_be(index, value)
+}
+
+pub fn DnsOutPacket.write_utf8(mut p: DnsOutPacket, s: str) fails { WriteError } {
+    if s.len() > MAX_LABEL_BYTES {
+        fail .NameTooLong
+    }
+    p.write_byte(s.len().to_u8())
+    p.write_bytes(std.bytes.of_str(s))
+}
+
+/// Writes a domain name using RFC 1035 §4.1.4 message compression and
+/// RFC 6763 §4.3 label unescaping.
+pub fn DnsOutPacket.write_name(mut p: DnsOutPacket, name: str) fails { WriteError } {
+    let labels = parse_escaped_name(name)
+    if labels.is_empty() {
+        p.write_byte(0)
+        return
+    }
+    for label in labels {
+        if label.len() > MAX_LABEL_BYTES {
+            fail .NameTooLong
+        }
+    }
+
+    // Build flat length-prefixed representation so suffixes preserve label boundaries.
+    let name_bytes: Vec<u8> = []
+    for label in labels {
+        name_bytes.push_byte(label.len().to_u8())
+        name_bytes.push_str(label)
+    }
+
+    let suffix_offset: u64 = 0
+    for label in labels {
+        let remaining = name_bytes.slice(suffix_offset, name_bytes.len())
+        if p.names.get_view(remaining) is .Some(off) {
+            let pointer: u16 = off | 0xC000
+            p.write_short(pointer)
+            return
+        }
+        // Only record offsets that fit in the 14-bit compression pointer field (0..16383).
+        if p.size() < 0x4000 {
+            p.names.insert(move remaining, p.size().to_u16())
+        }
+        suffix_offset += label.len() + 1
+        p.write_utf8(label)?
+    }
+
+    p.write_byte(0)
+}
+
+pub fn DnsOutPacket.write_question(mut p: DnsOutPacket, question: DnsQuestion) fails { WriteError } {
+    let start_size = p.size()
+    let name_res = try { p.write_name(question.entry.name)? }
+    if name_res is .Err(e) {
+        packet_rollback(mut p, start_size)
+        fail e
+    }
+    p.write_short(question.entry.ty.to_u16())
+    p.write_short(question.wire_class())
+    if p.size() > p.max_size {
+        packet_rollback(mut p, start_size)
+        fail .PacketFull
+    }
+}
+
+priv fn packet_write_rdata(mut p: DnsOutPacket, record: DnsRecord) fails { WriteError } {
+    match record.data {
+        .Address { ip, .. } => {
+            match ip {
+                .V4(v4) => {
+                    let octs = v4.octets()
+                    p.write_bytes(octs)
+                }
+                .V6(v6) => {
+                    let octs = v6.octets()
+                    p.write_bytes(octs)
+                }
+            }
+        }
+        .Pointer { alias } => {
+            p.write_name(alias)?
+        }
+        .Srv { priority, weight, port, host } => {
+            p.write_short(priority)
+            p.write_short(weight)
+            p.write_short(port)
+            p.write_name(host)?
+        }
+        .Txt { text } => {
+            p.write_bytes(text)
+        }
+        .HostInfo { cpu, os } => {
+            p.write_bytes(std.bytes.of_str(cpu))
+            p.write_bytes(std.bytes.of_str(os))
+        }
+        .NSec { next_domain, type_bitmap } => {
+            p.write_name(next_domain)?
+            p.write_byte(0)
+            p.write_byte(type_bitmap.len().to_u8())
+            p.write_bytes(type_bitmap)
+        }
+    }
+}
+
+pub fn DnsOutPacket.write_record(mut p: DnsOutPacket, record: DnsRecord) fails { WriteError } {
+    let start_size = p.size()
+    let name_res = try { p.write_name(record.get_name().to_owned())? }
+    if name_res is .Err(e) {
+        packet_rollback(mut p, start_size)
+        fail e
+    }
+    p.write_short(record.entry.ty.to_u16())
+    let wire_class: u16 = if record.entry.cache_flush {
+        record.entry.class | CLASS_CACHE_FLUSH
+    } else {
+        record.entry.class
+    }
+    p.write_short(wire_class)
+    p.write_u32(record.ttl)
+
+    // Placeholder for RDLENGTH
+    p.write_short(0)
+    let rdata_start = p.size()
+
+    let rdata_res = try { packet_write_rdata(mut p, record)? }
+    if rdata_res is .Err(e) {
+        packet_rollback(mut p, start_size)
+        fail e
+    }
+
+    let rdata_len = p.size() - rdata_start
+    if rdata_len > 0xFFFF {
+        packet_rollback(mut p, start_size)
+        fail .PacketFull
+    }
+    p.set_short_at(rdata_start - 2, rdata_len.to_u16())
+
+    if p.size() > p.max_size {
+        packet_rollback(mut p, start_size)
+        fail .PacketFull
+    }
+}
+
+pub fn DnsOutPacket.set_truncated(mut p: DnsOutPacket) {
+    let flags = read_u16_be(p.data, 2)
+    p.set_short_at(2, flags | FLAGS_TC)
+}
+
+pub fn DnsOutPacket.write_header(mut p: DnsOutPacket, id: u16, flags: u16) {
+    p.set_short_at(0, id)
+    p.set_short_at(2, flags)
+    p.set_short_at(4, p.question_count)
+    p.set_short_at(6, p.answer_count)
+    p.set_short_at(8, p.auth_count)
+    p.set_short_at(10, p.addi_count)
+}
+
+priv struct PacketBuilder {
+    wire_id: u16
+    flags: u16
+    is_query: bool
+    max_size: u64
+    is_ipv4: bool
+    finished: Vec<DnsOutPacket>
+    current: DnsOutPacket
+}
+
+priv fn builder_new(out: DnsOutgoing, max_size: u64, is_ipv4: bool) -> PacketBuilder {
+    PacketBuilder {
+        wire_id: out.wire_id(),
+        flags: out.flags,
+        is_query: out.is_query(),
+        max_size,
+        is_ipv4,
+        finished: [],
+        current: DnsOutPacket.new(max_size),
+    }
+}
+
+priv fn builder_flush(mut b: PacketBuilder) {
+    b.current.write_header(b.wire_id, b.flags)
+    let next = DnsOutPacket.new(b.max_size)
+    let done = std.mem.replace(mut b.current, move next)
+    b.finished.push(move done)
+}
+
+priv fn builder_add_question(mut b: PacketBuilder, q: DnsQuestion) {
+    let r1 = try { b.current.write_question(q)? }
+    if r1 is .Ok(()) {
+        packet_bump(mut b.current, .Question)
+        return
+    }
+    if r1 is .Err(.NameTooLong) {
+        return
+    }
+    if !b.current.is_empty() {
+        builder_flush(mut b)
+        let r2 = try { b.current.write_question(q)? }
+        if r2 is .Ok(()) {
+            packet_bump(mut b.current, .Question)
+        }
+    }
+}
+
+priv fn builder_add_record(mut b: PacketBuilder, section: Section, rec: DnsRecord) {
+    let r1 = try { b.current.write_record(rec)? }
+    if r1 is .Ok(()) {
+        packet_bump(mut b.current, section)
+        return
+    }
+    if r1 is .Err(.NameTooLong) {
+        return
+    }
+    if !b.current.is_empty() {
+        builder_flush(mut b)
+        let r2 = try { b.current.write_record(rec)? }
+        if r2 is .Ok(()) {
+            packet_bump(mut b.current, section)
+            return
+        }
+        if r2 is .Err(.NameTooLong) {
+            return
+        }
+    }
+    // Single record larger than MTU: allow up to RFC 6762 §17 absolute ceiling.
+    b.current.max_size = max_pkt_absolute(b.is_ipv4)
+    let r3 = try { b.current.write_record(rec)? }
+    if r3 is .Ok(()) {
+        packet_bump(mut b.current, section)
+        builder_flush(mut b)
+    } else {
+        b.current.max_size = b.max_size
+    }
+}
+
+priv fn builder_finish(move b: PacketBuilder) -> Vec<DnsOutPacket> {
+    if !b.current.is_empty() || b.finished.is_empty() {
+        builder_flush(mut b)
+    }
+    let packets = b.finished
+    if b.is_query && packets.len() > 1 {
+        let last = packets.len() - 1
+        for i in 0..last {
+            packets[i].set_truncated()
+        }
+    }
+    packets
+}
+
+/// Representation of one outgoing DNS message that encodes into one or more wire packets.
+pub struct DnsOutgoing {
+    pub flags: u16
+    pub id: u16 = 0
+    pub multicast: bool = true
+    pub questions: Vec<DnsQuestion> = []
+    pub answers: Vec<DnsRecord> = []
+    pub authorities: Vec<DnsRecord> = []
+    pub additionals: Vec<DnsRecord> = []
+    pub known_answer_count: i64 = 0
+}
+
+pub fn DnsOutgoing.new(flags: u16) -> DnsOutgoing {
+    DnsOutgoing { flags }
+}
+
+pub fn DnsOutgoing.answers_count(out: DnsOutgoing) -> u64 {
+    out.answers.len()
+}
+
+pub fn DnsOutgoing.set_id(mut out: DnsOutgoing, id: u16) {
+    out.id = id
+}
+
+pub fn DnsOutgoing.set_multicast(mut out: DnsOutgoing, multicast: bool) {
+    out.multicast = multicast
+}
+
+pub fn DnsOutgoing.wire_id(out: DnsOutgoing) -> u16 {
+    if out.multicast { 0 } else { out.id }
+}
+
+pub fn DnsOutgoing.is_query(out: DnsOutgoing) -> bool {
+    (out.flags & FLAGS_QR_MASK) == FLAGS_QR_QUERY
+}
+
+pub fn DnsOutgoing.add_question(mut out: DnsOutgoing, move name: str, qtype: RRType) {
+    out.questions.push(DnsQuestion.new(move name, qtype, CLASS_IN))
+}
+
+pub fn DnsOutgoing.add_question_from(mut out: DnsOutgoing, q: DnsQuestion) {
+    out.questions.push(q.clone())
+}
+
+pub fn DnsOutgoing.add_answer_record(mut out: DnsOutgoing, move answer: DnsRecord) {
+    out.answers.push(move answer)
+}
+
+pub fn DnsOutgoing.add_additional_answer(mut out: DnsOutgoing, move answer: DnsRecord) {
+    out.additionals.push(move answer)
+}
+
+pub fn DnsOutgoing.add_authority(mut out: DnsOutgoing, move record: DnsRecord) {
+    out.authorities.push(move record)
+}
+
+/// Adds `answer` unless suppressed by known answers in `msg`.
+pub fn DnsOutgoing.add_answer(mut out: DnsOutgoing, msg: DnsIncoming, move answer: DnsRecord) -> bool {
+    if answer.suppressed_by_answers(msg.answers) {
+        out.known_answer_count += 1
+        return false
+    }
+    out.answers.push(move answer)
+    true
+}
+
+/// Adjusts records for a RFC 6762 §6.7 legacy unicast response:
+/// clears cache-flush and caps TTL at 10 seconds.
+pub fn DnsOutgoing.update_records_for_legacy_unicast(mut out: DnsOutgoing) {
+    for r in mut out.answers {
+        r.entry.cache_flush = false
+        if r.ttl > LEGACY_UNICAST_MAX_TTL { r.ttl = LEGACY_UNICAST_MAX_TTL }
+    }
+    for r in mut out.additionals {
+        r.entry.cache_flush = false
+        if r.ttl > LEGACY_UNICAST_MAX_TTL { r.ttl = LEGACY_UNICAST_MAX_TTL }
+    }
+    for r in mut out.authorities {
+        r.entry.cache_flush = false
+        if r.ttl > LEGACY_UNICAST_MAX_TTL { r.ttl = LEGACY_UNICAST_MAX_TTL }
+    }
+}
+
+/// Encodes into one or more wire packets, each up to `max_size` bytes.
+pub fn DnsOutgoing.to_packets(out: DnsOutgoing, max_size: u64, is_ipv4: bool) -> Vec<DnsOutPacket> {
+    let b = builder_new(out, max_size, is_ipv4)
+    for q in out.questions {
+        builder_add_question(mut b, q)
+    }
+    for ans in out.answers {
+        builder_add_record(mut b, .Answer, ans)
+    }
+    for auth in out.authorities {
+        builder_add_record(mut b, .Authority, auth)
+    }
+    for addi in out.additionals {
+        builder_add_record(mut b, .Additional, addi)
+    }
+    builder_finish(move b)
+}
+
+/// Encodes into raw wire byte buffers.
+pub fn DnsOutgoing.to_data_on_wire(out: DnsOutgoing, max_size: u64, is_ipv4: bool) -> Vec<Vec<u8>> {
+    let packets = out.to_packets(max_size, is_ipv4)
+    let raw: Vec<Vec<u8>> = []
+    for p in move packets {
+        raw.push(move p.data)
+    }
+    raw
+}
+
+/// An incoming parsed DNS message (query or response).
+pub struct DnsIncoming {
+    pub questions: Vec<DnsQuestion>
+    pub answers: Vec<DnsRecord>
+    pub authorities: Vec<DnsRecord>
+    pub additional: Vec<DnsRecord>
+    pub id: u16
+    pub flags: u16
+    pub num_questions: u16
+    pub num_answers: u16
+    pub num_authorities: u16
+    pub num_additionals: u16
+    pub interface_id: InterfaceId
+}
+
+pub fn DnsIncoming.is_query(m: DnsIncoming) -> bool {
+    (m.flags & FLAGS_QR_MASK) == FLAGS_QR_QUERY
+}
+
+pub fn DnsIncoming.is_response(m: DnsIncoming) -> bool {
+    (m.flags & FLAGS_QR_MASK) == FLAGS_QR_RESPONSE
+}
+
+/// Whether this query is a probe (carries proposed records in the Authority section).
+pub fn DnsIncoming.is_probe(m: DnsIncoming) -> bool {
+    m.num_authorities > 0
+}
+
+pub fn DnsIncoming.into_all_records(move m: DnsIncoming) -> Vec<DnsRecord> {
+    let all = m.answers
+    all.append_move(move m.authorities)
+    all.append_move(move m.additional)
+    all
+}
+
+/// Parses raw DNS wire bytes received on `interface_id` at timestamp `now_ns`.
+pub fn DnsIncoming.parse(data: [u8], move interface_id: InterfaceId, now_ns: u64) -> DnsIncoming fails { Error } {
+    let parser = DnsParser {
+        data,
+        offset: 0,
+        is_response: false,
+        interface_id: move interface_id,
+        now_ns,
+    }
+    let res = try { parse_sections(mut parser)? }
+    match move res {
+        .Ok(msg) => msg
+        .Err(e) => fail .Msg("${e.message()}; raw packet length: ${data.len()}")
+    }
+}
+
+priv struct DnsParser {
+    data: [u8]
+    offset: u64
+    is_response: bool
+    interface_id: InterfaceId
+    now_ns: u64
+}
+
+priv fn parse_sections(mut p: DnsParser) -> DnsIncoming fails { Error } {
+    if p.data.len() < MSG_HEADER_LEN {
+        fail .Msg("DNS incoming: header is too short: ${p.data.len()} bytes")
+    }
+    let id = read_u16_be(p.data, 0)
+    let flags = read_u16_be(p.data, 2)
+    let num_questions = read_u16_be(p.data, 4)
+    let num_answers = read_u16_be(p.data, 6)
+    let num_authorities = read_u16_be(p.data, 8)
+    let num_additionals = read_u16_be(p.data, 10)
+    p.offset = MSG_HEADER_LEN
+    p.is_response = (flags & FLAGS_QR_MASK) == FLAGS_QR_RESPONSE
+
+    let questions = parse_questions(mut p, num_questions)?
+    let answers = parse_rr_records(mut p, num_answers)?
+    let authorities = parse_rr_records(mut p, num_authorities)?
+    let additional = parse_rr_records(mut p, num_additionals)?
+
+    DnsIncoming {
+        questions: move questions,
+        answers: move answers,
+        authorities: move authorities,
+        additional: move additional,
+        id,
+        flags,
+        num_questions,
+        num_answers,
+        num_authorities,
+        num_additionals,
+        interface_id: p.interface_id.clone(),
+    }
+}
+
+priv fn parse_questions(mut p: DnsParser, count: u16) -> Vec<DnsQuestion> fails { Error } {
+    let out: Vec<DnsQuestion> = []
+    for i in 0..count.to_u64() {
+        let name = parser_read_name(mut p)?
+        let rem = p.data.len() - p.offset
+        if rem < 4 {
+            fail .Msg("DNS incoming: question idx $i too short: $rem")
+        }
+        let ty = read_u16_be(p.data, p.offset)
+        let class = read_u16_be(p.data, p.offset + 2)
+        p.offset += 4
+        if RRType.from_u16(ty) is .Some(rr_type) {
+            out.push(DnsQuestion.new(move name, rr_type, class))
+        }
+    }
+    out
+}
+
+priv fn parse_rr_records(mut p: DnsParser, count: u16) -> Vec<DnsRecord> fails { Error } {
+    let out: Vec<DnsRecord> = []
+    for _ in 0..count.to_u64() {
+        let name = parser_read_name(mut p)?
+        let rem = p.data.len() - p.offset
+        if rem < 10 {
+            fail .Msg("read_others: RR '$name' is too short after name: $rem bytes")
+        }
+        let ty = read_u16_be(p.data, p.offset)
+        let class = read_u16_be(p.data, p.offset + 2)
+        let ttl = read_u32_be(p.data, p.offset + 4)
+        if ttl == 0 && p.is_response {
+            // RFC 6762 §10.1: goodbye records with TTL 0 are cached with TTL 1s.
+            ttl = 1
+        }
+        let rdata_len: u64 = read_u16_be(p.data, p.offset + 8).to_u64()
+        p.offset += 10
+        let next_offset = p.offset + rdata_len
+        if next_offset > p.data.len() {
+            let avail = p.data.len() - p.offset
+            fail .Msg("RR $name RDATA length $rdata_len is invalid: remain data len: $avail")
+        }
+
+        // Per-record decode: malformed RDATA skips only that record and re-anchors to next_offset.
+        let rec_res = try { parser_read_rdata(mut p, ty, class, ttl, rdata_len, name)? }
+        if rec_res is .Ok(.Some(rec)) {
+            if p.offset == next_offset {
+                out.push(move rec)
+            }
+        }
+        p.offset = next_offset
+    }
+    out
+}
+
+priv fn parser_read_rdata(
+    mut p: DnsParser,
+    ty: u16,
+    class: u16,
+    ttl: u32,
+    rdata_len: u64,
+    name: str,
+) -> Option<DnsRecord> fails { Error } {
+    let .Some(rr_type) = RRType.from_u16(ty) else { return .None }
+    match rr_type {
+        .CNAME | .PTR => {
+            let alias = parser_read_name(mut p)?
+            .Some(DnsRecord.new_pointer(name.clone(), rr_type, class, ttl, move alias, p.now_ns))
+        }
+        .TXT => {
+            let bytes = parser_read_vec(mut p, rdata_len)?
+            .Some(DnsRecord.new_txt(name.clone(), class, ttl, move bytes, p.now_ns))
+        }
+        .SRV => {
+            let priority = parser_read_u16(mut p)?
+            let weight = parser_read_u16(mut p)?
+            let port = parser_read_u16(mut p)?
+            let host = parser_read_name(mut p)?
+            .Some(DnsRecord.new_srv(name.clone(), class, ttl, priority, weight, port, move host, p.now_ns))
+        }
+        .HINFO => {
+            let cpu = parser_read_char_string(mut p)?
+            let os = parser_read_char_string(mut p)?
+            .Some(DnsRecord.new_host_info(name.clone(), rr_type, class, ttl, move cpu, move os, p.now_ns))
+        }
+        .A => {
+            let ip = parser_read_ipv4(mut p)?
+            .Some(DnsRecord.new_address(
+                name.clone(),
+                rr_type,
+                class,
+                ttl,
+                .V4(ip),
+                p.interface_id.clone(),
+                p.now_ns,
+            ))
+        }
+        .AAAA => {
+            let ip = parser_read_ipv6(mut p)?
+            .Some(DnsRecord.new_address(
+                name.clone(),
+                rr_type,
+                class,
+                ttl,
+                .V6(ip),
+                p.interface_id.clone(),
+                p.now_ns,
+            ))
+        }
+        .NSEC => {
+            let next_domain = parser_read_name(mut p)?
+            let bitmap = parser_read_type_bitmap(mut p)?
+            .Some(DnsRecord.new_nsec(name.clone(), class, ttl, move next_domain, move bitmap, p.now_ns))
+        }
+        _ => .None
+    }
+}
+
+priv fn parser_read_u16(mut p: DnsParser) -> u16 fails { Error } {
+    if p.data.len() - p.offset < 2 {
+        fail .Msg("read_u16: slice len is only ${p.data.len() - p.offset}")
+    }
+    let val = read_u16_be(p.data, p.offset)
+    p.offset += 2
+    val
+}
+
+priv fn parser_read_vec(mut p: DnsParser, length: u64) -> Vec<u8> fails { Error } {
+    if p.data.len() - p.offset < length {
+        fail .Msg("DNS Incoming: not enough data to read a chunk of data")
+    }
+    let v: Vec<u8> = Vec.with_capacity(length)
+    v.push_bytes(p.data[p.offset..p.offset + length])
+    p.offset += length
+    v
+}
+
+priv fn parser_read_string(mut p: DnsParser, length: u64) -> str fails { Error } {
+    if p.data.len() - p.offset < length {
+        fail .Msg("DNS Incoming: not enough data to read a string")
+    }
+    let s = std.text.from_utf8_slice(p.data[p.offset..p.offset + length]) catch {
+        std.Malformed { .. } => fail .Msg("DNS Incoming: invalid UTF-8 string")
+    }
+    p.offset += length
+    s
+}
+
+priv fn parser_read_char_string(mut p: DnsParser) -> str fails { Error } {
+    if p.offset >= p.data.len() {
+        fail .Msg("read_char_string: no length byte at offset ${p.offset}, data len ${p.data.len()}")
+    }
+    let length: u64 = p.data[p.offset].to_u64()
+    p.offset += 1
+    parser_read_string(mut p, length)?
+}
+
+priv fn parser_read_ipv4(mut p: DnsParser) -> std.sys.Ipv4Addr fails { Error } {
+    if p.data.len() - p.offset < 4 {
+        fail .Msg("DNS Incoming: not enough data to read an IPV4")
+    }
+    let o = p.offset
+    let octs: [u8; 4] = [p.data[o], p.data[o + 1], p.data[o + 2], p.data[o + 3]]
+    p.offset += 4
+    std.sys.Ipv4Addr.from_octets(octs)
+}
+
+priv fn parser_read_ipv6(mut p: DnsParser) -> std.sys.Ipv6Addr fails { Error } {
+    if p.data.len() - p.offset < 16 {
+        fail .Msg("DNS Incoming: not enough data to read an IPV6")
+    }
+    let o = p.offset
+    let octs: [u8; 16] = [
+        p.data[o], p.data[o + 1], p.data[o + 2], p.data[o + 3],
+        p.data[o + 4], p.data[o + 5], p.data[o + 6], p.data[o + 7],
+        p.data[o + 8], p.data[o + 9], p.data[o + 10], p.data[o + 11],
+        p.data[o + 12], p.data[o + 13], p.data[o + 14], p.data[o + 15],
+    ]
+    p.offset += 16
+    std.sys.Ipv6Addr.from_octets(octs)
+}
+
+priv fn parser_read_type_bitmap(mut p: DnsParser) -> Vec<u8> fails { Error } {
+    if p.data.len() - p.offset < 2 {
+        fail .Msg("DnsIncoming is too short: ${p.data.len()} at NSEC Type Bit Map offset ${p.offset}")
+    }
+    let block_num = p.data[p.offset]
+    p.offset += 1
+    if block_num != 0 {
+        fail .Msg("NSEC block number is not 0: $block_num")
+    }
+    let block_len: u64 = p.data[p.offset].to_u64()
+    if block_len < 1 || block_len > 32 {
+        fail .Msg("NSEC block length must be in the range 1-32: $block_len")
+    }
+    p.offset += 1
+    if p.data.len() - p.offset < block_len {
+        fail .Msg("NSEC block overflow: ${p.offset + block_len} over RData len ${p.data.len()}")
+    }
+    let bm: Vec<u8> = Vec.with_capacity(block_len)
+    bm.push_bytes(p.data[p.offset..p.offset + block_len])
+    p.offset += block_len
+    bm
+}
+
+priv fn parser_read_name(mut p: DnsParser) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let wire_len: u64 = 0
+    let next_off = read_labels(p.data, p.offset, mut out, mut wire_len)?
+    p.offset = next_off
+    out.to_str() catch {
+        std.Malformed { .. } => fail .Msg("read_name: invalid UTF-8")
+    }
+}
+
+priv fn read_labels(
+    data: [u8],
+    start_offset: u64,
+    mut out: std.bytes.Bytes,
+    mut wire_len: u64,
+) -> u64 fails { Error } {
+    let offset = start_offset
+    let first_return_offset: Option<u64> = .None
+    loop {
+        if offset >= data.len() {
+            fail .Msg("read_labels: offset: $offset data len ${data.len()}")
+        }
+        let length = data[offset]
+        if length == 0 {
+            if first_return_offset is .Some(ret) {
+                return ret
+            }
+            return offset + 1
+        }
+        let tag = length & 0xC0
+        if tag == 0x00 {
+            offset += 1
+            let label_len: u64 = length.to_u64()
+            let ending = offset + label_len
+            if ending > data.len() {
+                fail .Msg("read_labels: ending $ending exceeds data length ${data.len()}")
+            }
+            let label = std.text.from_utf8_slice(data[offset..ending]) catch {
+                std.Malformed { .. } => fail .Msg("read_labels: invalid UTF-8 in label")
+            }
+            wire_len += label_len + 1
+            if wire_len > MAX_NAME_BYTES {
+                fail .Msg("read_labels: name exceeds $MAX_NAME_BYTES bytes")
+            }
+            for i in 0..label.len() {
+                let b = label.byte(i)
+                if b == '.' || b == '\\' {
+                    out.push_byte('\\')
+                }
+                out.push_byte(b)
+            }
+            out.push_byte('.')
+            offset = ending
+        } else if tag == 0xC0 {
+            if first_return_offset is .None {
+                first_return_offset = .Some(offset + 2)
+            }
+            // Resolve chain of compression pointers; each must point strictly backwards.
+            let pointer_at = offset
+            let target = loop {
+                if data.len() - pointer_at < 2 {
+                    fail .Msg("follow_pointer: u16 slice len is only ${data.len() - pointer_at}")
+                }
+                let tgt: u64 = (read_u16_be(data, pointer_at) ^ 0xC000).to_u64()
+                if tgt >= pointer_at {
+                    fail .Msg("Invalid name compression: pointer $tgt at offset $pointer_at must point backwards")
+                }
+                if (data[tgt] & 0xC0) != 0xC0 {
+                    break tgt
+                }
+                pointer_at = tgt
+            }
+            offset = target
+        } else {
+            fail .Msg("Bad name with invalid length: $length at offset $offset")
+        }
+    }
+}
+
+pub fn read_u16_be(data: [u8], at: u64) -> u16 {
+    (data[at].to_u16() << 8) | data[at + 1].to_u16()
+}
+
+pub fn read_u32_be(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24)
+        | (data[at + 1].to_u32() << 16)
+        | (data[at + 2].to_u32() << 8)
+        | data[at + 3].to_u32()
+}

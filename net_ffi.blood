@@ -1,0 +1,209 @@
+namespace mdns_sd
+
+/// Metadata returned alongside a received mDNS UDP datagram (`IP_PKTINFO` / `IPV6_PKTINFO`).
+@derive(Copy, Eq)
+pub struct RecvPktInfo {
+    pub bytes_read: u64
+    pub src_ip: IpAddr
+    pub src_port: u16
+    pub dst_ip: IpAddr
+    pub if_index: u32
+}
+
+/// Low-level C FFI bindings to `c/mdns_net.c`.
+pub shareable extern service MdnsNetSys {
+    fn get_ifaddrs(mut buf: [u8]) -> i32 fails { std.os.Errno } = "mdns_net_get_ifaddrs"
+    fn open_multicast_socket(is_ipv6: i32, port: u16) -> i32 fails { std.os.Errno } = "mdns_net_open_multicast_socket"
+    fn close_fd(fd: i32) -> i32 fails { std.os.Errno } = "mdns_net_close_fd"
+    fn join_multicast_v4(fd: i32, group_host: u32, if_ip_host: u32) -> i32 fails { std.os.Errno } = "mdns_net_join_multicast_v4"
+    fn leave_multicast_v4(fd: i32, group_host: u32, if_ip_host: u32) -> i32 fails { std.os.Errno } = "mdns_net_leave_multicast_v4"
+    fn join_multicast_v6(fd: i32, group: [u8], if_index: u32) -> i32 fails { std.os.Errno } = "mdns_net_join_multicast_v6"
+    fn leave_multicast_v6(fd: i32, group: [u8], if_index: u32) -> i32 fails { std.os.Errno } = "mdns_net_leave_multicast_v6"
+    fn set_multicast_if_v4(fd: i32, if_ip_host: u32) -> i32 fails { std.os.Errno } = "mdns_net_set_multicast_if_v4"
+    fn set_multicast_if_v6(fd: i32, if_index: u32) -> i32 fails { std.os.Errno } = "mdns_net_set_multicast_if_v6"
+    fn set_multicast_loop_v4(fd: i32, on: i32) -> i32 fails { std.os.Errno } = "mdns_net_set_multicast_loop_v4"
+    fn set_multicast_loop_v6(fd: i32, on: i32) -> i32 fails { std.os.Errno } = "mdns_net_set_multicast_loop_v6"
+    fn recv_pktinfo(fd: i32, is_ipv6: i32, mut payload: [u8], mut meta: [u8]) -> i64 fails { std.os.Errno } = "mdns_net_recv_pktinfo"
+    fn send_to(fd: i32, is_ipv6: i32, dst_ip: [u8], dst_port: u16, scope_id: u32, payload: [u8]) -> i64 fails { std.os.Errno } = "mdns_net_send_to"
+}
+
+priv const IF_REC_SIZE: u64 = 108
+
+priv fn read_u32_le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
+
+priv fn decode_ipv4_at(data: [u8], at: u64) -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_octets([data[at], data[at + 1], data[at + 2], data[at + 3]])
+}
+
+priv fn decode_ipv6_at(data: [u8], at: u64) -> std.sys.Ipv6Addr {
+    std.sys.Ipv6Addr.from_octets([
+        data[at], data[at + 1], data[at + 2], data[at + 3],
+        data[at + 4], data[at + 5], data[at + 6], data[at + 7],
+        data[at + 8], data[at + 9], data[at + 10], data[at + 11],
+        data[at + 12], data[at + 13], data[at + 14], data[at + 15],
+    ])
+}
+
+/// High-level mDNS networking service (defaulting to POSIX sockets via `MdnsNet.Live`).
+pub shareable service MdnsNet default MdnsNet.Live {
+    fn get_ifaddrs() -> Vec<NetInterface> fails { std.os.Errno }
+    fn open_multicast_socket(is_ipv6: bool, port: u16) -> i32 fails { std.os.Errno }
+    fn close_fd(fd: i32)
+    fn join_multicast_v4(fd: i32, group: std.sys.Ipv4Addr, if_ip: std.sys.Ipv4Addr) fails { std.os.Errno }
+    fn leave_multicast_v4(fd: i32, group: std.sys.Ipv4Addr, if_ip: std.sys.Ipv4Addr) fails { std.os.Errno }
+    fn join_multicast_v6(fd: i32, group: std.sys.Ipv6Addr, if_index: u32) fails { std.os.Errno }
+    fn leave_multicast_v6(fd: i32, group: std.sys.Ipv6Addr, if_index: u32) fails { std.os.Errno }
+    fn set_multicast_if_v4(fd: i32, if_ip: std.sys.Ipv4Addr) fails { std.os.Errno }
+    fn set_multicast_if_v6(fd: i32, if_index: u32) fails { std.os.Errno }
+    fn set_multicast_loop_v4(fd: i32, on: bool) fails { std.os.Errno }
+    fn set_multicast_loop_v6(fd: i32, on: bool) fails { std.os.Errno }
+    fn recv_pktinfo(fd: i32, is_ipv6: bool, mut payload: [u8]) -> RecvPktInfo fails { std.os.Errno }
+    fn send_to(fd: i32, dst_ip: IpAddr, dst_port: u16, scope_id: u32, payload: [u8]) -> u64 fails { std.os.Errno }
+}
+
+pub layer MdnsNet.Live: MdnsNet needs { MdnsNetSys } {
+    fn get_ifaddrs() -> Vec<NetInterface> fails { std.os.Errno } {
+        let buf = Vec.zeroed_u8(IF_REC_SIZE * 256)
+        let count_i32 = MdnsNetSys.get_ifaddrs(mut buf.view_of_mut())?
+        let out: Vec<NetInterface> = []
+        if count_i32 <= 0 {
+            return out
+        }
+        let count: u64 = count_i32.to_u64()
+        let bytes = buf.view_of()
+        for i in 0..count {
+            let base = i * IF_REC_SIZE
+            let idx = read_u32_le(bytes, base)
+            let flags = read_u32_le(bytes, base + 4)
+            let is_v6 = (flags & 1) != 0
+            let is_loopback = (flags & 2) != 0
+            let is_oper_up = (flags & 4) != 0
+            let is_p2p = (flags & 8) != 0
+            let addr: IfAddr = if is_v6 {
+                .V6 { ip: decode_ipv6_at(bytes, base + 8), netmask: decode_ipv6_at(bytes, base + 24) }
+            } else {
+                .V4 { ip: decode_ipv4_at(bytes, base + 8), netmask: decode_ipv4_at(bytes, base + 24) }
+            }
+            let nlen: u64 = bytes[base + 40].to_u64()
+            let clamped = if nlen > 63 { 63 } else { nlen }
+            let name = std.text.from_utf8_slice(bytes[base + 41..base + 41 + clamped]) ?? ""
+            out.push(NetInterface {
+                name: move name,
+                index: idx,
+                addr,
+                is_loopback,
+                is_oper_up,
+                is_p2p,
+            })
+        }
+        out
+    }
+
+    fn open_multicast_socket(is_ipv6: bool, port: u16) -> i32 fails { std.os.Errno } {
+        MdnsNetSys.open_multicast_socket(if is_ipv6 { 1 } else { 0 }, port)?
+    }
+
+    fn close_fd(fd: i32) {
+        let _ = try { MdnsNetSys.close_fd(fd)? }
+    }
+
+    fn join_multicast_v4(fd: i32, group: std.sys.Ipv4Addr, if_ip: std.sys.Ipv4Addr) fails { std.os.Errno } {
+        let _ = MdnsNetSys.join_multicast_v4(fd, group.bits(), if_ip.bits())?
+    }
+
+    fn leave_multicast_v4(fd: i32, group: std.sys.Ipv4Addr, if_ip: std.sys.Ipv4Addr) fails { std.os.Errno } {
+        let _ = MdnsNetSys.leave_multicast_v4(fd, group.bits(), if_ip.bits())?
+    }
+
+    fn join_multicast_v6(fd: i32, group: std.sys.Ipv6Addr, if_index: u32) fails { std.os.Errno } {
+        let octs = group.octets()
+        let _ = MdnsNetSys.join_multicast_v6(fd, octs, if_index)?
+    }
+
+    fn leave_multicast_v6(fd: i32, group: std.sys.Ipv6Addr, if_index: u32) fails { std.os.Errno } {
+        let octs = group.octets()
+        let _ = MdnsNetSys.leave_multicast_v6(fd, octs, if_index)?
+    }
+
+    fn set_multicast_if_v4(fd: i32, if_ip: std.sys.Ipv4Addr) fails { std.os.Errno } {
+        let _ = MdnsNetSys.set_multicast_if_v4(fd, if_ip.bits())?
+    }
+
+    fn set_multicast_if_v6(fd: i32, if_index: u32) fails { std.os.Errno } {
+        let _ = MdnsNetSys.set_multicast_if_v6(fd, if_index)?
+    }
+
+    fn set_multicast_loop_v4(fd: i32, on: bool) fails { std.os.Errno } {
+        let _ = MdnsNetSys.set_multicast_loop_v4(fd, if on { 1 } else { 0 })?
+    }
+
+    fn set_multicast_loop_v6(fd: i32, on: bool) fails { std.os.Errno } {
+        let _ = MdnsNetSys.set_multicast_loop_v6(fd, if on { 1 } else { 0 })?
+    }
+
+    fn recv_pktinfo(fd: i32, is_ipv6: bool, mut payload: [u8]) -> RecvPktInfo fails { std.os.Errno } {
+        let meta = Vec.zeroed_u8(38)
+        let n = MdnsNetSys.recv_pktinfo(fd, if is_ipv6 { 1 } else { 0 }, mut payload, mut meta.view_of_mut())?
+        let mb = meta.view_of()
+        let src_ip: IpAddr = if is_ipv6 { .V6(decode_ipv6_at(mb, 0)) } else { .V4(decode_ipv4_at(mb, 0)) }
+        let src_port = read_u16_be(mb, 16)
+        let dst_ip: IpAddr = if is_ipv6 { .V6(decode_ipv6_at(mb, 18)) } else { .V4(decode_ipv4_at(mb, 18)) }
+        let if_index = read_u32_le(mb, 34)
+        RecvPktInfo {
+            bytes_read: n.to_u64(),
+            src_ip,
+            src_port,
+            dst_ip,
+            if_index,
+        }
+    }
+
+    fn send_to(fd: i32, dst_ip: IpAddr, dst_port: u16, scope_id: u32, payload: [u8]) -> u64 fails { std.os.Errno } {
+        match dst_ip {
+            .V4(v4) => {
+                let octs = v4.octets()
+                let n = MdnsNetSys.send_to(fd, 0, octs, dst_port, 0, payload)?
+                n.to_u64()
+            }
+            .V6(v6) => {
+                let octs = v6.octets()
+                let n = MdnsNetSys.send_to(fd, 1, octs, dst_port, scope_id, payload)?
+                n.to_u64()
+            }
+        }
+    }
+}
+
+/// Returns all OS IP addresses currently assigned to `id`.
+pub fn InterfaceId.get_addrs(id: InterfaceId) -> Vec<IpAddr> needs { MdnsNet } {
+    let ifaces = (try { MdnsNet.get_ifaddrs()? }).ok() ?? []
+    let out: Vec<IpAddr> = []
+    for iface in ifaces {
+        if iface.index == id.index {
+            out.push(iface.ip())
+        }
+    }
+    out
+}
+
+/// Returns valid network interfaces on the host (operational up, non-P2P,
+/// optionally including loopback and Apple P2P interfaces).
+pub fn my_ip_interfaces(with_loopback: bool, with_apple_p2p: bool) -> Vec<NetInterface> needs { MdnsNet } {
+    let all = (try { MdnsNet.get_ifaddrs()? }).ok() ?? []
+    let out: Vec<NetInterface> = []
+    for iface in move all {
+        if iface.is_oper_up
+            && !iface.is_p2p
+            && (!iface.is_loopback || with_loopback)
+            && (with_apple_p2p || !is_apple_p2p_by_name(iface.name))
+        {
+            out.push(move iface)
+        }
+    }
+    out
+}

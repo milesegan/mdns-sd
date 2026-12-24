@@ -1,0 +1,784 @@
+namespace mdns_sd
+
+/// Returned when sending on an interface fails with `EADDRNOTAVAIL`.
+pub struct IntfAddrInvalid {
+    pub iface: NetInterface
+}
+
+/// A failed attempt to join the multicast group on one interface + IP family.
+pub struct JoinFailure {
+    pub name: str
+    pub addrs: Set<IfAddr>
+    pub error: str
+}
+
+/// Outgoing packet encoding configuration for one interface + IP family.
+@derive(Copy, Eq)
+pub struct SendConfig {
+    pub port: u16
+    pub max_packet_size: u64
+    pub is_ipv4: bool
+}
+
+/// Joins the IPv4 mDNS multicast group on `ip`, treating `EADDRINUSE` as already joined.
+pub fn join_multicast_v4(fd: i32, ip: std.sys.Ipv4Addr) needs { MdnsNet } fails { std.os.Errno } {
+    let res = try { MdnsNet.join_multicast_v4(fd, GROUP_ADDR_V4, ip)? }
+    if res is .Err(e) {
+        if e.code == std.os.EADDRINUSE {
+            return
+        }
+        fail e
+    }
+}
+
+/// Leaves the IPv4 mDNS group on interface `if_index` by `ip`, avoiding dropping a
+/// shared membership or Apple's first-membership drop bug.
+pub fn leave_multicast_v4(
+    fd: i32,
+    ip: std.sys.Ipv4Addr,
+    if_index: u32,
+    current_ifaddrs: [NetInterface],
+) needs { MdnsNet } {
+    let on_host = false
+    let on_intf = false
+    for intf in current_ifaddrs {
+        if intf.ip() == .V4(ip) {
+            on_host = true
+            if intf.index == if_index {
+                on_intf = true
+            }
+        }
+    }
+    if on_host && !on_intf {
+        return
+    }
+    if !on_host && std.os.target() is .MacOs {
+        return
+    }
+    let _ = try { MdnsNet.leave_multicast_v4(fd, GROUP_ADDR_V4, ip)? }
+}
+
+/// Joins the mDNS multicast group for `intf` on `fd`.
+pub fn join_multicast_group(fd: i32, intf: NetInterface) needs { MdnsNet } fails { Error } {
+    match intf.ip() {
+        .V4(ip) => {
+            join_multicast_v4(fd, ip) catch {
+                std.os.Errno { code } => fail .Msg("PKT join multicast group on addr ${ip.text()}: errno $code")
+            }
+        }
+        .V6(ip) => {
+            MdnsNet.join_multicast_v6(fd, GROUP_ADDR_V6, intf.index) catch {
+                std.os.Errno { code } => fail .Msg("PKT join multicast group on addr ${ip.text()}: errno $code")
+            }
+        }
+    }
+}
+
+/// Records `intf`'s address into `my_intfs`, joining the multicast group first if
+/// the interface does not yet hold a membership for this IP family.
+pub fn add_intf_addr(
+    mut my_intfs: Map<u32, MyIntf>,
+    mut join_failures: Map<(u32, bool), JoinFailure>,
+    fd: i32,
+    intf: NetInterface,
+) -> bool needs { MdnsNet } {
+    let if_index = intf.index
+    let is_v4 = intf.ip().is_ipv4()
+
+    let already_exists = false
+    let has_membership = false
+    if my_intfs.get_view(if_index) is .Some(existing) {
+        if existing.addrs.contains(intf.addr) {
+            already_exists = true
+        }
+        has_membership = if is_v4 {
+            existing.next_ifaddr_v4() is .Some(_)
+        } else {
+            existing.next_ifaddr_v6() is .Some(_)
+        }
+    }
+    if already_exists {
+        return false
+    }
+
+    let failure_key = (if_index, is_v4)
+    if !has_membership {
+        let join_res = try { join_multicast_group(fd, intf)? }
+        if join_res is .Err(e) {
+            let f = join_failures.remove(failure_key) ?? JoinFailure {
+                name: intf.name.clone(),
+                addrs: Set.new(),
+                error: "",
+            }
+            let _ = f.addrs.insert(intf.addr)
+            f.error = e.message()
+            join_failures.insert(failure_key, move f)
+            return false
+        }
+    }
+
+    let _ = join_failures.remove(failure_key)
+    let updated = my_intfs.modify(if_index) { mut entry =>
+        let _ = entry.addrs.insert(intf.addr)
+    }
+    if !updated {
+        let addrs: Set<IfAddr> = Set.new()
+        let _ = addrs.insert(intf.addr)
+        my_intfs.insert(if_index, MyIntf {
+            name: intf.name.clone(),
+            index: if_index,
+            addrs: move addrs,
+            max_packet_size_v4: MAX_PKT_DEFAULT,
+            max_packet_size_v6: MAX_PKT_DEFAULT,
+        })
+    }
+    true
+}
+
+/// Sends a single unicast packet to `(dst_ip, dst_port)` (RFC 6762 §6.7).
+pub fn unicast_on_intf(
+    packet: [u8],
+    dst_ip: IpAddr,
+    dst_port: u16,
+    scope_id: u32,
+    fd: i32,
+) needs { MdnsNet } {
+    let max_size = max_pkt_absolute(dst_ip.is_ipv4())
+    if packet.len() > max_size {
+        return
+    }
+    let _ = try { MdnsNet.send_to(fd, dst_ip, dst_port, scope_id, packet)? }
+}
+
+/// Sends a single multicast packet to the IPv4 or IPv6 mDNS group on `port`.
+pub fn multicast_on_intf(
+    packet: [u8],
+    if_index: u32,
+    if_addr: IfAddr,
+    fd: i32,
+    port: u16,
+) needs { MdnsNet } {
+    let max_size = max_pkt_absolute(if_addr.is_ipv4())
+    if packet.len() > max_size {
+        return
+    }
+    match if_addr {
+        .V4 { .. } => {
+            let _ = try { MdnsNet.send_to(fd, .V4(GROUP_ADDR_V4), port, 0, packet)? }
+        }
+        .V6 { .. } => {
+            let _ = try { MdnsNet.send_to(fd, .V6(GROUP_ADDR_V6), port, if_index, packet)? }
+        }
+    }
+}
+
+/// Encodes and transmits `out` over `my_intf` via `fd` (multicast or legacy unicast).
+/// Returns the wire packets sent, or fails `IntfAddrInvalid` on `EADDRNOTAVAIL`.
+pub fn send_dns_outgoing(
+    out: DnsOutgoing,
+    my_intf: MyIntf,
+    fd: i32,
+    is_ipv4_sock: bool,
+    port: u16,
+    source: Option<IfAddr>,
+    unicast_dest: Option<(IpAddr, u16)>,
+) -> Vec<Vec<u8>> needs { MdnsNet } fails { IntfAddrInvalid } {
+    let if_addr: IfAddr = match source {
+        .Some(a) => a
+        .None => {
+            let opt = if is_ipv4_sock { my_intf.next_ifaddr_v4() } else { my_intf.next_ifaddr_v6() }
+            let .Some(a) = opt else { return [] }
+            a
+        }
+    }
+    let is_ipv4 = if_addr.is_ipv4()
+    if !out.is_query() && out.answers_count() == 0 && out.additionals.is_empty() {
+        return []
+    }
+
+    match if_addr.ip() {
+        .V4(ipv4) => {
+            let set_res = try { MdnsNet.set_multicast_if_v4(fd, ipv4)? }
+            if set_res is .Err(e) {
+                if e.code == std.os.EADDRNOTAVAIL {
+                    fail IntfAddrInvalid {
+                        iface: NetInterface {
+                            name: my_intf.name.clone(),
+                            index: my_intf.index,
+                            addr: if_addr,
+                            is_loopback: ipv4_is_loopback(ipv4),
+                            is_oper_up: false,
+                            is_p2p: false,
+                        },
+                    }
+                }
+                return []
+            }
+        }
+        .V6(ipv6) => {
+            let set_res = try { MdnsNet.set_multicast_if_v6(fd, my_intf.index)? }
+            if set_res is .Err(e) {
+                if e.code == std.os.EADDRNOTAVAIL {
+                    fail IntfAddrInvalid {
+                        iface: NetInterface {
+                            name: my_intf.name.clone(),
+                            index: my_intf.index,
+                            addr: if_addr,
+                            is_loopback: ipv6_is_loopback(ipv6),
+                            is_oper_up: false,
+                            is_p2p: false,
+                        },
+                    }
+                }
+                return []
+            }
+        }
+    }
+
+    let max_pkt = my_intf.max_packet_size(is_ipv4)
+    let packet_list = out.to_data_on_wire(max_pkt, is_ipv4)
+    for packet in packet_list {
+        match unicast_dest {
+            .Some((dst_ip, dst_port)) => {
+                let scope_id: u32 = if dst_ip.is_ipv6() { my_intf.index } else { 0 }
+                unicast_on_intf(packet, dst_ip, dst_port, scope_id, fd)
+            }
+            .None => {
+                multicast_on_intf(packet, my_intf.index, if_addr, fd, port)
+            }
+        }
+    }
+    packet_list
+}
+
+/// Prepares an announcement `DnsOutgoing` if all unique records finished probing
+/// (or probing is disabled), otherwise enqueues probe records into `dns_registry`.
+pub fn prepare_announce(
+    info: ServiceInfo,
+    intf: MyIntf,
+    mut dns_registry: DnsRegistry,
+    is_ipv4: bool,
+    now_ns: u64,
+    probe_jitter_ms: u64,
+) -> Option<DnsOutgoing> {
+    let intf_addrs = if is_ipv4 {
+        info.get_addrs_on_my_intf_v4(intf)
+    } else {
+        info.get_addrs_on_my_intf_v6(intf)
+    }
+    if intf_addrs.is_empty() {
+        return .None
+    }
+
+    let service_fullname = dns_registry.resolve_name(info.fullname)
+    let probing_count: u64 = 0
+    let out = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    let create_time_ns = sat_add_u64(now_ns, probe_jitter_ms * NS_PER_MS)
+
+    out.add_answer_record(DnsRecord.new_pointer(
+        info.ty_domain.clone(),
+        .PTR,
+        CLASS_IN,
+        info.other_ttl,
+        service_fullname.clone(),
+        now_ns,
+    ))
+
+    if info.sub_domain is .Some(sub) {
+        out.add_answer_record(DnsRecord.new_pointer(
+            sub.clone(),
+            .PTR,
+            CLASS_IN,
+            info.other_ttl,
+            service_fullname.clone(),
+            now_ns,
+        ))
+    }
+
+    let resolved_host = dns_registry.resolve_name(info.server)
+    let srv = DnsRecord.new_srv(
+        info.fullname.clone(),
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        info.host_ttl,
+        info.priority,
+        info.weight,
+        info.port,
+        move resolved_host,
+        now_ns,
+    )
+    if dns_registry.name_changes.get_cloned(info.fullname) is .Some(new_name) {
+        srv.set_new_name(move new_name)
+    }
+    if !info.requires_probe || dns_registry.is_probing_done(srv, info.fullname, create_time_ns) {
+        out.add_answer_record(move srv)
+    } else {
+        probing_count += 1
+    }
+
+    let txt = DnsRecord.new_txt(
+        info.fullname.clone(),
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        info.other_ttl,
+        info.generate_txt(),
+        now_ns,
+    )
+    if dns_registry.name_changes.get_cloned(info.fullname) is .Some(new_name) {
+        txt.set_new_name(move new_name)
+    }
+    if !info.requires_probe || dns_registry.is_probing_done(txt, info.fullname, create_time_ns) {
+        out.add_answer_record(move txt)
+    } else {
+        probing_count += 1
+    }
+
+    let intf_id = intf.interface_id()
+    for address in intf_addrs {
+        let dns_addr = DnsRecord.new_address(
+            info.server.clone(),
+            ip_address_rr_type(address),
+            CLASS_IN | CLASS_CACHE_FLUSH,
+            info.host_ttl,
+            address,
+            intf_id.clone(),
+            now_ns,
+        )
+        if dns_registry.name_changes.get_cloned(info.server) is .Some(new_name) {
+            dns_addr.set_new_name(move new_name)
+        }
+        if !info.requires_probe || dns_registry.is_probing_done(dns_addr, info.fullname, create_time_ns) {
+            out.add_answer_record(move dns_addr)
+        } else {
+            probing_count += 1
+        }
+    }
+
+    if probing_count > 0 {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Announces `info` on `intf` via `fd` if probing is complete, enforcing the RFC 6762 §6 rate limit.
+pub fn announce_service_on_intf(
+    mut dns_registry: DnsRegistry,
+    info: ServiceInfo,
+    intf: MyIntf,
+    fd: i32,
+    is_ipv4: bool,
+    port: u16,
+    now_ns: u64,
+    probe_jitter_ms: u64,
+) -> bool needs { MdnsNet } fails { IntfAddrInvalid } {
+    let .Some(out) = prepare_announce(info, intf, mut dns_registry, is_ipv4, now_ns, probe_jitter_ms) else {
+        return false
+    }
+    let announced = out.answers.clone()
+    dns_registry.apply_multicast_rate_limit(
+        mut out,
+        now_ns,
+        is_ipv4,
+        MULTICAST_RATE_LIMIT_MILLIS * NS_PER_MS,
+    )
+    if out.answers_count() > 0 {
+        let _ = send_dns_outgoing(out, intf, fd, is_ipv4, port, .None, .None)?
+    }
+    dns_registry.record_announced(info.fullname, is_ipv4, announced)
+    true
+}
+
+/// Checks probes in `dns_registry` at `now_ns`: builds probe queries to send and
+/// returns names of probes that have finished (750 ms elapsed).
+pub fn check_probing(
+    mut dns_registry: DnsRegistry,
+    mut timers: MinTimerHeap,
+    now_ns: u64,
+) -> (DnsOutgoing, Vec<str>) {
+    let expired_probes: Vec<str> = []
+    let out = DnsOutgoing.new(FLAGS_QR_QUERY)
+
+    dns_registry.probing.for_each_mut { name, mut probe =>
+        if now_ns >= probe.next_send_ns {
+            if probe.expired(now_ns) {
+                expired_probes.push(name.clone())
+            } else {
+                out.add_question(name.clone(), .ANY)
+                for r in probe.records {
+                    out.add_authority(r.clone())
+                }
+                probe.update_next_send(now_ns)
+                timers.push(probe.next_send_ns)
+            }
+        }
+    }
+
+    (move out, move expired_probes)
+}
+
+/// Moves expired probes to `active`, returns `(waiting_services, name_change_events)`.
+pub fn handle_expired_probes(
+    move expired_probes: Vec<str>,
+    intf_name: str,
+    mut dns_registry: DnsRegistry,
+) -> (Set<str>, Vec<DnsNameChange>) {
+    let waiting_services: Set<str> = Set.new()
+    let name_changes: Vec<DnsNameChange> = []
+
+    for name in move expired_probes {
+        let .Some(probe) = dns_registry.probing.remove(name) else { continue }
+        for r in probe.records {
+            if r.get_new_name() is .Some(new_name) {
+                let new_owned = new_name.to_owned()
+                dns_registry.name_changes.insert(name.clone(), new_owned.clone())
+                name_changes.push(DnsNameChange {
+                    original: r.get_original_name().to_owned(),
+                    new_name: move new_owned,
+                    rr_type: r.get_type(),
+                    intf_name: intf_name.clone(),
+                })
+            }
+        }
+
+        if !probe.records.is_empty() {
+            let existing = dns_registry.active.remove(name) ?? []
+            existing.append_move(move probe.records)
+            dns_registry.active.insert(move name, move existing)
+            for svc in probe.waiting_services.items_view() {
+                let _ = waiting_services.insert(svc.clone())
+            }
+        }
+    }
+
+    (move waiting_services, move name_changes)
+}
+
+/// Checks for conflicts between an incoming answer and our probing records (RFC 6762 §9).
+pub fn handle_answer_conflict(
+    answer: DnsRecord,
+    my_intf: MyIntf,
+    mut dns_registry: DnsRegistry,
+    mut my_services: Map<str, ServiceInfo>,
+    mut timers: MinTimerHeap,
+    if_index: u32,
+    now_ns: u64,
+    probe_jitter_ms: u64,
+) {
+    let name = answer.get_name().to_owned()
+    if !dns_registry.probing.contains(name) {
+        return
+    }
+
+    let ans_ty = answer.get_type()
+    let is_address = ans_ty == .A || ans_ty == .AAAA
+    if is_address {
+        if answer.address_ip() is .Some(ans_ip) {
+            if !addr_on_intf_link(my_intf, ans_ip) {
+                return
+            }
+            if is_own_address(my_services, dns_registry, name, ans_ip) {
+                return
+            }
+        }
+    }
+
+    let .Some(probe) = dns_registry.probing.remove(name) else { return }
+
+    if is_address {
+        let any_match = for r in probe.records {
+            if r.get_type() == ans_ty && r.get_class() == answer.get_class() && r.rrdata_match(answer) {
+                break true
+            }
+        } else {
+            false
+        }
+        if any_match {
+            dns_registry.probing.insert(move name, move probe)
+            return
+        }
+    }
+
+    let found_conflict = for r in probe.records {
+        let rty = r.get_type()
+        let in_group = if is_address { rty == .A || rty == .AAAA } else { rty == .SRV || rty == .TXT }
+        if in_group && r.get_class() == answer.get_class() {
+            if is_address || (rty == ans_ty && !r.rrdata_match(answer)) {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if !found_conflict {
+        dns_registry.probing.insert(move name, move probe)
+        return
+    }
+
+    let new_name = if is_address { hostname_change(name) } else { name_change(name) }
+
+    let new_records: Vec<DnsRecord> = []
+    let kept_probe_records: Vec<DnsRecord> = []
+    for r in move probe.records {
+        let rty = r.get_type()
+        let in_group = if is_address { rty == .A || rty == .AAAA } else { rty == .SRV || rty == .TXT }
+        if in_group {
+            new_records.push(move r)
+        } else {
+            kept_probe_records.push(move r)
+        }
+    }
+    probe.records = move kept_probe_records
+
+    // Also move active records of the same group under `name` to the new probe.
+    if dns_registry.active.remove(name) is .Some(active_recs) {
+        let kept_active: Vec<DnsRecord> = []
+        for r in move active_recs {
+            let rty = r.get_type()
+            let in_group = if is_address { rty == .A || rty == .AAAA } else { rty == .SRV || rty == .TXT }
+            if !in_group {
+                kept_active.push(move r)
+            } else {
+                let replaced = false
+                if !is_address {
+                    for nr in new_records {
+                        if nr.get_type() == rty {
+                            replaced = true
+                            break
+                        }
+                    }
+                }
+                if !replaced {
+                    new_records.push(move r)
+                }
+            }
+        }
+        if !kept_active.is_empty() {
+            dns_registry.active.insert(name.clone(), move kept_active)
+        }
+    }
+
+    for r in mut new_records {
+        r.set_new_name(new_name.clone())
+    }
+
+    let waiting_services = probe.waiting_services.clone()
+    if !probe.records.is_empty() {
+        dns_registry.probing.insert(name.clone(), move probe)
+    }
+
+    dns_registry.forget_announced_name(name)
+
+    if is_address {
+        my_services.for_each { _, service =>
+            let original = service.server
+            let resolved = dns_registry.resolve_name(original)
+            if std.text.eq_ignore_ascii_case(original, name) || std.text.eq_ignore_ascii_case(resolved, name) {
+                let _ = waiting_services.insert(service.fullname.clone())
+            }
+        }
+    }
+
+    for svc_name in waiting_services.items_view() {
+        let _ = my_services.modify(std.text.lower(svc_name)) { mut info =>
+            info.set_status(if_index, .Probing)
+        }
+    }
+
+    let create_time_ns = sat_add_u64(now_ns, probe_jitter_ms * NS_PER_MS)
+    for rec in move new_records {
+        let rec_name = rec.get_name().to_owned()
+        if dns_registry.update_hostname(name, rec_name, create_time_ns) {
+            timers.push(create_time_ns)
+        }
+        dns_registry.name_changes.insert(rec.get_original_name().to_owned(), rec_name.clone())
+
+        let new_probe = if dns_registry.probing.remove(rec_name) is .Some(p) {
+            p
+        } else {
+            let p = Probe.new(create_time_ns)
+            timers.push(p.next_send_ns)
+            p
+        }
+        new_probe.insert_record(move rec)
+        for svc in waiting_services.items_view() {
+            let _ = new_probe.waiting_services.insert(svc.clone())
+        }
+        dns_registry.probing.insert(move rec_name, move new_probe)
+    }
+}
+
+/// Adds SRV/TXT/A/AAAA answers for a directly queried service instance.
+pub fn add_answer_of_service(
+    mut out: DnsOutgoing,
+    msg: DnsIncoming,
+    entry_name: str,
+    service: ServiceInfo,
+    qtype: RRType,
+    intf_addrs: [IpAddr],
+    dns_registry: DnsRegistry,
+    now_ns: u64,
+) {
+    let fullname = dns_registry.resolve_name(service.fullname)
+    let hostname = dns_registry.resolve_name(service.server)
+
+    if (qtype == .SRV || qtype == .ANY) && !dns_registry.is_type_probing(fullname, .SRV) {
+        let _ = out.add_answer(
+            msg,
+            DnsRecord.new_srv(
+                entry_name.clone(),
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                service.host_ttl,
+                service.priority,
+                service.weight,
+                service.port,
+                hostname.clone(),
+                now_ns,
+            ),
+        )
+    }
+
+    if (qtype == .TXT || qtype == .ANY) && !dns_registry.is_type_probing(fullname, .TXT) {
+        let _ = out.add_answer(
+            msg,
+            DnsRecord.new_txt(
+                entry_name.clone(),
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                service.other_ttl,
+                service.generate_txt(),
+                now_ns,
+            ),
+        )
+    }
+
+    if qtype == .SRV {
+        for addr in intf_addrs {
+            if !dns_registry.is_address_probing(hostname, addr) {
+                out.add_additional_answer(DnsRecord.new_address(
+                    hostname.clone(),
+                    ip_address_rr_type(addr),
+                    CLASS_IN | CLASS_CACHE_FLUSH,
+                    service.host_ttl,
+                    addr,
+                    InterfaceId {},
+                    now_ns,
+                ))
+            }
+        }
+    }
+}
+
+/// Answers A, AAAA, SVCB, HTTPS, or ANY questions for a hostname owned by local services,
+/// synthesizing RFC 6762 §6.1 NSEC records for absent types.
+pub fn answer_hostname_question(
+    services: Map<str, ServiceInfo>,
+    intf: MyIntf,
+    question: DnsQuestion,
+    dns_registry: DnsRegistry,
+    mut out: DnsOutgoing,
+    msg: DnsIncoming,
+    now_ns: u64,
+) {
+    let if_index = intf.index
+    let qtype = question.entry.ty
+    let q_lower = std.text.lower(question.entry.name)
+    let hostname_opt: Option<str> = .None
+    let host_ttl: u32 = std.u32.MAX
+    let has_ipv4 = false
+    let has_ipv6 = false
+    let intf_id = intf.interface_id()
+
+    services.for_each { _, service =>
+        if service.get_status(if_index) != .Announced {
+            return
+        }
+        let svc_host = dns_registry.resolve_name(service.server)
+        if std.text.lower(svc_host) != q_lower {
+            return
+        }
+
+        let v4_all = service.get_addrs_on_my_intf_v4(intf)
+        let v6_all = service.get_addrs_on_my_intf_v6(intf)
+        if !v4_all.is_empty() { has_ipv4 = true }
+        if !v6_all.is_empty() { has_ipv6 = true }
+
+        let v4_ready: Vec<IpAddr> = []
+        for a in v4_all {
+            if !dns_registry.is_address_probing(svc_host, a) {
+                v4_ready.push(a)
+            }
+        }
+        let v6_ready: Vec<IpAddr> = []
+        for a in v6_all {
+            if !dns_registry.is_address_probing(svc_host, a) {
+                v6_ready.push(a)
+            }
+        }
+        if v4_ready.is_empty() && v6_ready.is_empty() {
+            return
+        }
+
+        hostname_opt = .Some(svc_host.clone())
+        if service.host_ttl < host_ttl {
+            host_ttl = service.host_ttl
+        }
+
+        if qtype == .A || qtype == .ANY {
+            for addr in v4_ready {
+                let _ = out.add_answer(
+                    msg,
+                    DnsRecord.new_address(
+                        svc_host.clone(),
+                        ip_address_rr_type(addr),
+                        CLASS_IN | CLASS_CACHE_FLUSH,
+                        service.host_ttl,
+                        addr,
+                        intf_id.clone(),
+                        now_ns,
+                    ),
+                )
+            }
+        }
+        if qtype == .AAAA || qtype == .ANY {
+            for addr in v6_ready {
+                let _ = out.add_answer(
+                    msg,
+                    DnsRecord.new_address(
+                        svc_host.clone(),
+                        ip_address_rr_type(addr),
+                        CLASS_IN | CLASS_CACHE_FLUSH,
+                        service.host_ttl,
+                        addr,
+                        intf_id.clone(),
+                        now_ns,
+                    ),
+                )
+            }
+        }
+    }
+
+    let missing = match qtype {
+        .A => !has_ipv4
+        .AAAA => !has_ipv6
+        .SVCB | .HTTPS => true
+        _ => false
+    }
+    if missing {
+        if hostname_opt is .Some(hostname) {
+            let bitmap: Vec<u8> = if has_ipv6 {
+                let b0: u8 = if has_ipv4 { 0x40 } else { 0 }
+                [b0, 0, 0, 0x08]
+            } else {
+                [0x40]
+            }
+            let _ = out.add_answer(
+                msg,
+                DnsRecord.new_nsec(
+                    hostname.clone(),
+                    CLASS_IN | CLASS_CACHE_FLUSH,
+                    host_ttl,
+                    move hostname,
+                    move bitmap,
+                    now_ns,
+                ),
+            )
+        }
+    }
+}
