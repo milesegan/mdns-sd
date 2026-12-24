@@ -424,10 +424,13 @@ pub fn check_service_name_length(ty_domain: str, limit: u8) fails { Error } {
     }
 }
 
-/// Validates that the first (instance) label of `fullname` fits in 63 wire bytes.
+/// Validates that the first (instance) label of `fullname` is non-empty and fits in 63 wire bytes.
 pub fn check_instance_label_length(fullname: str) fails { Error } {
     let (first, _) = split_first_label(fullname)
     let wire_len = escaped_label_wire_len(first)
+    if wire_len == 0 {
+        fail .Msg("Instance label cannot be empty: $fullname")
+    }
     if wire_len > MAX_LABEL_BYTES {
         fail .Msg("Instance label must be <= $MAX_LABEL_BYTES bytes on the wire, got $wire_len: $fullname")
     }
@@ -470,15 +473,21 @@ pub fn check_hostname(hostname: str) fails { Error } {
     if hostname == ".local." {
         fail .Msg("The part of the hostname before '.local.' cannot be empty")
     }
-    if hostname.len() > MAX_NAME_BYTES {
-        fail .Msg("Hostname length must be <= 255 bytes")
-    }
-    let labels = split_escaped_labels(hostname)
+    let trimmed = hostname[0..hostname.len() - 1].clone()
+    let labels = split_escaped_labels(trimmed)
+    let total_wire: u64 = 1 // terminating root 0x00 octet
     for label in labels {
         let wire_len = escaped_label_wire_len(label)
+        if wire_len == 0 {
+            fail .Msg("Hostname contains an empty label: $hostname")
+        }
         if wire_len > MAX_LABEL_BYTES {
             fail .Msg("Hostname label must be <= $MAX_LABEL_BYTES bytes on the wire, got $wire_len: $hostname")
         }
+        total_wire += wire_len + 1
+    }
+    if total_wire > MAX_NAME_BYTES {
+        fail .Msg("Hostname wire length must be <= $MAX_NAME_BYTES bytes, got $total_wire: $hostname")
     }
 }
 

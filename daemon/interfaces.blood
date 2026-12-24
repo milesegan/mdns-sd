@@ -1,0 +1,525 @@
+namespace mdns_sd
+
+priv fn zc_selected_intfs(zc: Zeroconf, interfaces: [NetInterface]) -> Vec<NetInterface> {
+    let n = interfaces.len()
+    let selected: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        selected.push(true)
+    }
+    for sel in zc.if_selections {
+        for i in 0..n {
+            if sel.if_kind.matches(interfaces[i]) {
+                let _ = try { selected.set(i, sel.selected)? }
+            }
+        }
+    }
+    let out: Vec<NetInterface> = []
+    for i in 0..n {
+        if selected[i] {
+            out.push(interfaces[i].clone())
+        }
+    }
+    out
+}
+
+priv fn zc_apply_max_packet_sizes(mut zc: Zeroconf, interfaces: [NetInterface]) {
+    let sels = zc.max_packet_sizes.clone()
+    zc.my_intfs.for_each_mut { if_index, mut my_intf =>
+        my_intf.max_packet_size_v4 = resolve_max_packet_size(sels, interfaces, if_index, true)
+        my_intf.max_packet_size_v6 = resolve_max_packet_size(sels, interfaces, if_index, false)
+    }
+}
+
+priv fn zc_intfs_with_ip(zc: Zeroconf, ip: IpAddr) -> Vec<u32> {
+    let out: Vec<u32> = []
+    zc.my_intfs.for_each { idx, my_intf =>
+        for a in my_intf.addrs.items_view() {
+            if a.ip() == ip {
+                out.push(idx)
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn zc_del_addr_in_my_services(mut zc: Zeroconf, ip: IpAddr) {
+    zc.my_services.for_each_mut { _, mut info =>
+        if info.addr_auto {
+            info.remove_ipaddr(ip)
+        }
+    }
+}
+
+priv fn zc_del_ip(mut zc: Zeroconf, ip: IpAddr) {
+    zc_del_addr_in_my_services(mut zc, ip)
+    zc_notify_monitors(mut zc, .IpDel(ip))
+}
+
+priv fn zc_del_interface_addr(
+    mut zc: Zeroconf,
+    intf: NetInterface,
+    current_ifaddrs: [NetInterface],
+) needs { MdnsNet } {
+    let if_index = intf.index
+    let is_v4 = intf.ip().is_ipv4()
+    let fail_key = (if_index, is_v4)
+    if zc.join_failures.remove(fail_key) is .Some(f) {
+        let _ = f.addrs.remove(intf.addr)
+        if !f.addrs.is_empty() {
+            zc.join_failures.insert(fail_key, move f)
+        }
+    }
+
+    let other_intfs = zc_intfs_with_ip(zc, intf.ip())
+    let shared = for idx in other_intfs {
+        if idx != if_index { break true }
+    } else {
+        false
+    }
+
+    let .Some(my_intf) = zc.my_intfs.remove(if_index) else { return }
+    let ip_removed = my_intf.addrs.remove(intf.addr)
+    if ip_removed {
+        match intf.ip() {
+            .V4(ipv4) => {
+                if !shared && my_intf.next_ifaddr_v4() is .None {
+                    if zc.ipv4_fd is .Some(fd4) {
+                        leave_multicast_v4(fd4, ipv4, if_index, current_ifaddrs)
+                    }
+                }
+            }
+            .V6(_) => {
+                if my_intf.next_ifaddr_v6() is .None {
+                    if zc.ipv6_fd is .Some(fd6) {
+                        let _ = try { MdnsNet.leave_multicast_v6(fd6, GROUP_ADDR_V6, if_index)? }
+                    }
+                }
+            }
+        }
+
+        if my_intf.addrs.is_empty() {
+            let _ = zc.dns_registry_map.remove(if_index)
+            zc.cache.remove_addrs_on_disabled_intf(if_index, IP_TYPE_BOTH)
+        } else {
+            let version_gone = if is_v4 {
+                my_intf.next_ifaddr_v4() is .None
+            } else {
+                my_intf.next_ifaddr_v6() is .None
+            }
+            if version_gone {
+                zc.cache.remove_addrs_on_disabled_intf(if_index, if is_v4 { IP_TYPE_V4 } else { IP_TYPE_V6 })
+            }
+            zc.my_intfs.insert(if_index, move my_intf)
+        }
+    } else {
+        zc.my_intfs.insert(if_index, move my_intf)
+    }
+
+    if ip_removed && !shared {
+        zc_notify_monitors(mut zc, .IpDel(intf.ip()))
+        zc_del_addr_in_my_services(mut zc, intf.ip())
+    }
+}
+
+priv fn zc_add_interface(
+    mut zc: Zeroconf,
+    intf: NetInterface,
+    interfaces: [NetInterface],
+) needs { MdnsNet, std.sys.Clock, std.sys.Random } {
+    let is_v4 = intf.ip().is_ipv4()
+    let fd_opt = if is_v4 { zc.ipv4_fd } else { zc.ipv6_fd }
+    let .Some(fd) = fd_opt else { return }
+
+    if !add_intf_addr(mut zc.my_intfs, mut zc.join_failures, fd, intf) {
+        return
+    }
+
+    let if_index = intf.index
+    let v4_max = resolve_max_packet_size(zc.max_packet_sizes, interfaces, if_index, true)
+    let v6_max = resolve_max_packet_size(zc.max_packet_sizes, interfaces, if_index, false)
+    let _ = zc.my_intfs.modify(if_index) { mut m =>
+        m.max_packet_size_v4 = v4_max
+        m.max_packet_size_v6 = v6_max
+    }
+
+    let .Some(my_intf) = zc.my_intfs.get_cloned(if_index) else { return }
+    let reg = zc.dns_registry_map.remove(if_index) ?? DnsRegistry.new()
+    let now_ns = std.sys.Clock.now()
+
+    let port = zc.port
+    let new_timers: Vec<u64> = []
+    let invalid_intfs: Vec<NetInterface> = []
+    let announced_services: Vec<str> = []
+    zc.my_services.for_each_mut { _, mut service_info =>
+        if service_info.addr_auto {
+            if !service_info.insert_ipaddr(intf) { return }
+        } else {
+            let has_addrs = if is_v4 {
+                !service_info.get_addrs_on_my_intf_v4(my_intf).is_empty()
+            } else {
+                !service_info.get_addrs_on_my_intf_v6(my_intf).is_empty()
+            }
+            if !has_addrs { return }
+        }
+        let jitter = random_u64_range(0, 250)
+        let ann = try { announce_service_on_intf(mut reg, service_info, my_intf, fd, is_v4, port, now_ns, jitter)? }
+        for t in reg.new_timers {
+            new_timers.push(t)
+        }
+        reg.new_timers.clear()
+        match move ann {
+            .Ok(true) => {
+                service_info.set_status(if_index, .Announced)
+                announced_services.push(service_info.fullname.clone())
+            }
+            .Ok(false) => {
+                service_info.set_status(if_index, .Probing)
+            }
+            .Err(IntfAddrInvalid { iface }) => {
+                invalid_intfs.push(move iface)
+            }
+        }
+    }
+    for t in new_timers {
+        zc.timers.push(t)
+    }
+    zc.dns_registry_map.insert(if_index, move reg)
+
+    if !invalid_intfs.is_empty() {
+        zc_queue_invalid_intfs(mut zc, move invalid_intfs)
+    }
+    if !announced_services.is_empty() {
+        let delay_ms = ANNOUNCE_SECOND_DELAY_MILLIS + random_u64_range(0, ANNOUNCE_SECOND_JITTER_MILLIS)
+        let next_ns = sat_add_u64(now_ns, delay_ms * NS_PER_MS)
+        for fullname in move announced_services {
+            zc_add_retransmission(mut zc, next_ns, .RegisterResend {
+                fullname: move fullname,
+                if_index,
+            })
+        }
+    }
+
+    let browse_tys: Vec<str> = []
+    let view = zc.service_queriers.view_linear()
+    for i in 0..view.len() {
+        browse_tys.push(view[i].ty_domain.clone())
+    }
+    for ty in browse_tys {
+        zc_send_query_on_intf(mut zc, ty, .PTR, my_intf)
+    }
+    zc_notify_monitors(mut zc, .IpAdd(intf.ip()))
+}
+
+priv fn zc_apply_intf_selections(mut zc: Zeroconf, interfaces: [NetInterface]) needs {
+    MdnsNet, std.sys.Clock, std.sys.Random
+} {
+    let n = interfaces.len()
+    let selected: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        selected.push(true)
+    }
+    for sel in zc.if_selections {
+        for i in 0..n {
+            if sel.if_kind.matches(interfaces[i]) {
+                let _ = try { selected.set(i, sel.selected)? }
+            }
+        }
+    }
+    for i in 0..n {
+        if selected[i] {
+            zc_add_interface(mut zc, interfaces[i], interfaces)
+        } else {
+            zc_del_interface_addr(mut zc, interfaces[i], interfaces)
+        }
+    }
+    zc_apply_max_packet_sizes(mut zc, interfaces)
+}
+
+priv fn zc_check_ip_changes(mut zc: Zeroconf) needs {
+    MdnsNet, std.sys.Clock, std.sys.Random
+} {
+    let my_ifaddrs = my_ip_interfaces(true, zc.include_apple_p2p)
+    let ifaddrs_map: Map<u32, Vec<IfAddr>> = Map.new()
+    for intf in my_ifaddrs {
+        ifaddrs_map.push_entry(intf.index, intf.addr)
+    }
+
+    // Drop join failures for addresses no longer present on the host.
+    let jf_keys = zc.join_failures.keys()
+    for key in jf_keys {
+        if zc.join_failures.remove(key) is .Some(f) {
+            let cur_opt = ifaddrs_map.get_cloned(key.0)
+            if cur_opt is .Some(cur_addrs) {
+                f.addrs.retain { a => cur_addrs.contains(a) }
+                if !f.addrs.is_empty() {
+                    zc.join_failures.insert(key, move f)
+                }
+            }
+        }
+    }
+
+    let deleted_intfs: Vec<(u32, Option<std.sys.Ipv4Addr>, Option<std.sys.Ipv6Addr>)> = []
+    let family_lost_intfs: Vec<(u32, Option<std.sys.Ipv4Addr>, Option<std.sys.Ipv6Addr>)> = []
+    let deleted_ips: Vec<IpAddr> = []
+    let intf_keys = zc.my_intfs.keys()
+
+    for if_index in intf_keys {
+        let .Some(my_intf) = zc.my_intfs.remove(if_index) else { continue }
+        let last_v4: Option<std.sys.Ipv4Addr> = .None
+        let last_v6: Option<std.sys.Ipv6Addr> = .None
+
+        if ifaddrs_map.get_view(if_index) is .Some(cur_addrs) {
+            let kept: Set<IfAddr> = Set.new()
+            for a in my_intf.addrs.items_view() {
+                if cur_addrs.contains(a) {
+                    let _ = kept.insert(a)
+                } else {
+                    match a.ip() {
+                        .V4(v4) => { last_v4 = .Some(v4) }
+                        .V6(v6) => { last_v6 = .Some(v6) }
+                    }
+                    deleted_ips.push(a.ip())
+                }
+            }
+            my_intf.addrs = move kept
+            if my_intf.addrs.is_empty() {
+                deleted_intfs.push((if_index, last_v4, last_v6))
+                zc.my_intfs.insert(if_index, move my_intf)
+            } else {
+                let lost_v4: Option<std.sys.Ipv4Addr> = if last_v4 is .Some(v4) && my_intf.next_ifaddr_v4() is .None {
+                    .Some(v4)
+                } else {
+                    .None
+                }
+                let lost_v6: Option<std.sys.Ipv6Addr> = if last_v6 is .Some(v6) && my_intf.next_ifaddr_v6() is .None {
+                    .Some(v6)
+                } else {
+                    .None
+                }
+                if lost_v4 is .Some(_) || lost_v6 is .Some(_) {
+                    family_lost_intfs.push((if_index, lost_v4, lost_v6))
+                }
+                zc.my_intfs.insert(if_index, move my_intf)
+            }
+        } else {
+            for a in my_intf.addrs.items_view() {
+                match a.ip() {
+                    .V4(v4) => { last_v4 = .Some(v4) }
+                    .V6(v6) => { last_v6 = .Some(v6) }
+                }
+                deleted_ips.push(a.ip())
+            }
+            deleted_intfs.push((if_index, last_v4, last_v6))
+            zc.my_intfs.insert(if_index, move my_intf)
+        }
+    }
+
+    for lost in family_lost_intfs {
+        let (if_index, lost_v4, lost_v6) = lost
+        if lost_v4 is .Some(v4) {
+            if zc_intfs_with_ip(zc, .V4(v4)).is_empty() {
+                if zc.ipv4_fd is .Some(fd4) {
+                    leave_multicast_v4(fd4, v4, if_index, my_ifaddrs)
+                }
+            }
+            zc.cache.remove_addrs_on_disabled_intf(if_index, IP_TYPE_V4)
+        }
+        if lost_v6 is .Some(_) {
+            if zc.ipv6_fd is .Some(fd6) {
+                let _ = try { MdnsNet.leave_multicast_v6(fd6, GROUP_ADDR_V6, if_index)? }
+            }
+            zc.cache.remove_addrs_on_disabled_intf(if_index, IP_TYPE_V6)
+        }
+    }
+
+    for del in deleted_intfs {
+        let (if_index, last_v4, last_v6) = del
+        let .Some(my_intf) = zc.my_intfs.remove(if_index) else { continue }
+        let _ = zc.dns_registry_map.remove(if_index)
+        if last_v4 is .Some(v4) {
+            if zc_intfs_with_ip(zc, .V4(v4)).is_empty() {
+                if zc.ipv4_fd is .Some(fd4) {
+                    leave_multicast_v4(fd4, v4, if_index, my_ifaddrs)
+                }
+            }
+        }
+        if last_v6 is .Some(_) {
+            if zc.ipv6_fd is .Some(fd6) {
+                let _ = try { MdnsNet.leave_multicast_v6(fd6, GROUP_ADDR_V6, my_intf.index)? }
+            }
+        }
+        let res = zc.cache.remove_records_on_intf(my_intf.interface_id())
+        zc_notify_service_removal(mut zc, move res.removed_instances)
+        zc_resolve_updated_instances(mut zc, res.modified_instances)
+    }
+
+    deleted_ips.sort()
+    deleted_ips.dedup()
+    for ip in deleted_ips {
+        if zc_intfs_with_ip(zc, ip).is_empty() {
+            zc_del_ip(mut zc, ip)
+        } else if ip is .V4(v4) {
+            if zc.ipv4_fd is .Some(fd4) {
+                let _ = try { join_multicast_v4(fd4, v4)? }
+            }
+        }
+    }
+
+    zc_apply_intf_selections(mut zc, my_ifaddrs)
+}
+
+priv fn zc_running_state(zc: Zeroconf) -> RunningState {
+    let by_index: Map<u32, EnabledIntf> = Map.new()
+
+    zc.my_intfs.for_each { idx, my_intf =>
+        let v4_addrs: Vec<IpAddr> = []
+        let v6_addrs: Vec<IpAddr> = []
+        for a in my_intf.addrs.items_view() {
+            if a.is_ipv4() { v4_addrs.push(a.ip()) } else { v6_addrs.push(a.ip()) }
+        }
+        v4_addrs.sort()
+        v6_addrs.sort()
+        let m4: Option<Membership> = if v4_addrs.is_empty() {
+            .None
+        } else {
+            .Some(Membership { addrs: move v4_addrs, join_error: .None })
+        }
+        let m6: Option<Membership> = if v6_addrs.is_empty() {
+            .None
+        } else {
+            .Some(Membership { addrs: move v6_addrs, join_error: .None })
+        }
+        by_index.insert(idx, EnabledIntf {
+            name: my_intf.name.clone(),
+            index: idx,
+            ipv4: move m4,
+            ipv6: move m6,
+        })
+    }
+
+    zc.join_failures.for_each { key, failure =>
+        let (idx, is_v4) = key
+        let addrs: Vec<IpAddr> = []
+        for a in failure.addrs.items_view() {
+            addrs.push(a.ip())
+        }
+        addrs.sort()
+        let entry = by_index.remove(idx) ?? EnabledIntf {
+            name: failure.name.clone(),
+            index: idx,
+            ipv4: .None,
+            ipv6: .None,
+        }
+        if is_v4 && entry.ipv4 is .None {
+            entry.ipv4 = .Some(Membership { addrs: move addrs, join_error: .Some(failure.error.clone()) })
+        } else if !is_v4 && entry.ipv6 is .None {
+            entry.ipv6 = .Some(Membership { addrs: move addrs, join_error: .Some(failure.error.clone()) })
+        }
+        by_index.insert(idx, move entry)
+    }
+
+    let indices = by_index.keys()
+    indices.sort()
+    let enabled: Vec<EnabledIntf> = []
+    for idx in indices {
+        if by_index.remove(idx) is .Some(e) {
+            enabled.push(move e)
+        }
+    }
+
+    RunningState {
+        ipv4_socket: zc.ipv4_socket_state.clone(),
+        ipv6_socket: zc.ipv6_socket_state.clone(),
+        enabled_intfs: move enabled,
+    }
+}
+
+priv fn zc_exec_get_metrics(mut zc: Zeroconf, move resp: std.sync.Sink<Metrics>) {
+    zc_set_counter(mut zc, .CachedPTR, zc.cache.ptr_count().to_i64())
+    zc_set_counter(mut zc, .CachedSRV, zc.cache.srv_count().to_i64())
+    zc_set_counter(mut zc, .CachedAddr, zc.cache.addr_count().to_i64())
+    zc_set_counter(mut zc, .CachedTxt, zc.cache.txt_count().to_i64())
+    zc_set_counter(mut zc, .CachedNSec, zc.cache.nsec_count().to_i64())
+    zc_set_counter(mut zc, .CachedSubtype, zc.cache.subtype_count().to_i64())
+    zc_set_counter(mut zc, .Timer, zc.timers.len().to_i64())
+
+    let probe_cnt: u64 = 0
+    let active_cnt: u64 = 0
+    let timer_cnt: u64 = 0
+    let name_chg_cnt: u64 = 0
+    zc.dns_registry_map.for_each { _, reg =>
+        probe_cnt += reg.probing.len()
+        reg.active.for_each { _, recs => active_cnt += recs.len() }
+        timer_cnt += reg.new_timers.len()
+        name_chg_cnt += reg.name_changes.len()
+    }
+    zc_set_counter(mut zc, .DnsRegistryProbe, probe_cnt.to_i64())
+    zc_set_counter(mut zc, .DnsRegistryActive, active_cnt.to_i64())
+    zc_set_counter(mut zc, .DnsRegistryTimer, timer_cnt.to_i64())
+    zc_set_counter(mut zc, .DnsRegistryNameChange, name_chg_cnt.to_i64())
+
+    let _ = resp.try_send(Metrics { counters: zc.counters.clone() })
+    std.sync.Sink.release(move resp)
+}
+
+priv fn zc_process_set_option(mut zc: Zeroconf, move opt: DaemonOption) needs {
+    MdnsNet, std.sys.Clock, std.sys.Random
+} {
+    match move opt {
+        .ServiceNameLenMax(len) => { zc.service_name_len_max = len }
+        .IpCheckInterval(ms) => {
+            zc.ip_check_interval_ms = ms
+            zc_schedule_ip_check(mut zc, std.sys.Clock.now())
+        }
+        .MaxPacketSize { kinds, size } => {
+            let interfaces = my_ip_interfaces(true, zc.include_apple_p2p)
+            for k in move kinds {
+                zc.max_packet_sizes.push(MaxPacketSizeSelection {
+                    if_kind: resolve_addr_to_index(k, interfaces),
+                    max_packet_size: size,
+                })
+            }
+            zc_apply_max_packet_sizes(mut zc, interfaces)
+        }
+        .EnableInterface(kinds) => {
+            let interfaces = my_ip_interfaces(true, zc.include_apple_p2p)
+            for k in move kinds {
+                zc.if_selections.push(IfSelection {
+                    if_kind: resolve_addr_to_index(k, interfaces),
+                    selected: true,
+                })
+            }
+            zc_apply_intf_selections(mut zc, interfaces)
+        }
+        .DisableInterface(kinds) => {
+            let interfaces = my_ip_interfaces(true, zc.include_apple_p2p)
+            for k in move kinds {
+                zc.if_selections.push(IfSelection {
+                    if_kind: resolve_addr_to_index(k, interfaces),
+                    selected: false,
+                })
+            }
+            zc_apply_intf_selections(mut zc, interfaces)
+        }
+        .MulticastLoopV4(on) => {
+            zc.multicast_loop_v4 = on
+            if zc.ipv4_fd is .Some(fd4) {
+                let _ = try { MdnsNet.set_multicast_loop_v4(fd4, on)? }
+            }
+        }
+        .MulticastLoopV6(on) => {
+            zc.multicast_loop_v6 = on
+            if zc.ipv6_fd is .Some(fd6) {
+                let _ = try { MdnsNet.set_multicast_loop_v6(fd6, on)? }
+            }
+        }
+        .AcceptUnsolicited(accept) => { zc.accept_unsolicited = accept }
+        .IncludeAppleP2P(enable) => {
+            if zc.include_apple_p2p != enable {
+                zc.include_apple_p2p = enable
+                zc_check_ip_changes(mut zc)
+            }
+        }
+    }
+}

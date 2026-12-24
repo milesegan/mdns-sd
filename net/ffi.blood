@@ -68,13 +68,22 @@ pub shareable service MdnsNet default MdnsNet.Live {
 
 pub layer MdnsNet.Live: MdnsNet needs { MdnsNetSys } {
     fn get_ifaddrs() -> Vec<NetInterface> fails { std.os.Errno } {
-        let buf = Vec.zeroed_u8(IF_REC_SIZE * 256)
+        let cap_recs: u64 = 256
+        let buf = Vec.zeroed_u8(IF_REC_SIZE * cap_recs)
         let count_i32 = MdnsNetSys.get_ifaddrs(mut buf.view_of_mut())?
+        if count_i32 > cap_recs.to_i32() {
+            cap_recs = count_i32.to_u64()
+            buf = Vec.zeroed_u8(IF_REC_SIZE * cap_recs)
+            count_i32 = MdnsNetSys.get_ifaddrs(mut buf.view_of_mut())?
+        }
         let out: Vec<NetInterface> = []
         if count_i32 <= 0 {
             return out
         }
         let count: u64 = count_i32.to_u64()
+        if count > cap_recs {
+            count = cap_recs
+        }
         let bytes = buf.view_of()
         for i in 0..count {
             let base = i * IF_REC_SIZE

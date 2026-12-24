@@ -1,0 +1,997 @@
+namespace mdns_sd
+
+priv fn zc_find_service_sub(zc: Zeroconf, ty_domain: str) -> Option<u64> {
+    let view = zc.service_queriers.view_linear()
+    for i in 0..view.len() {
+        if std.text.eq_ignore_ascii_case(view[i].ty_domain, ty_domain) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn zc_has_service_querier(zc: Zeroconf, ty_domain: str) -> bool {
+    zc_find_service_sub(zc, ty_domain) is .Some(_)
+}
+
+priv fn zc_service_live(zc: Zeroconf, ty_domain: str, sub_id: u64) -> bool {
+    let .Some(i) = zc_find_service_sub(zc, ty_domain) else { return false }
+    zc.service_queriers.view_linear()[i].sub_id == sub_id
+}
+
+priv fn zc_wants_subtypes(zc: Zeroconf, browsed: str) -> bool {
+    let .Some(i) = zc_find_service_sub(zc, browsed) else { return false }
+    zc.service_queriers.view_linear()[i].options.live_subtypes
+}
+
+priv fn zc_subtype_watched_types(zc: Zeroconf) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let view = zc.service_queriers.view_linear()
+    for i in 0..view.len() {
+        if view[i].options.live_subtypes {
+            let primary = split_sub_domain(view[i].ty_domain).0
+            let _ = out.insert(std.text.lower(primary))
+        }
+    }
+    out
+}
+
+priv fn zc_clear_service_retransmissions(mut zc: Zeroconf, ty_domain: str) {
+    zc.retransmissions.retain { r =>
+        if r.action is .Browse { ty_domain: t, .. } {
+            !std.text.eq_ignore_ascii_case(t, ty_domain)
+        } else {
+            true
+        }
+    }
+}
+
+priv fn zc_remove_service_sub(mut zc: Zeroconf, ty_domain: str) -> Option<ServiceSub> {
+    zc_clear_service_retransmissions(mut zc, ty_domain)
+    let .Some(idx) = zc_find_service_sub(zc, ty_domain) else { return .None }
+    (try { zc.service_queriers.swap_remove(idx)? }).ok()
+}
+
+priv fn zc_has_service_or_subtype_querier(zc: Zeroconf, primary_ty: str) -> bool {
+    let view = zc.service_queriers.view_linear()
+    for i in 0..view.len() {
+        let q_ty = view[i].ty_domain
+        if std.text.eq_ignore_ascii_case(q_ty, primary_ty) {
+            return true
+        }
+        let q_primary = split_sub_domain(q_ty).0
+        if std.text.eq_ignore_ascii_case(q_primary, primary_ty) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn zc_push_service(mut zc: Zeroconf, ty_domain: str, move event: ServiceEvent) {
+    let .Some(idx) = zc_find_service_sub(zc, ty_domain) else { return }
+    let res = zc.service_queriers.view_linear()[idx].sink.try_send(move event)
+    // Match upstream keepsimple1/mdns-sd: close and remove the subscription on both
+    // Closed and Full so a slow consumer never silently loses state transitions.
+    if res is .Err(_) {
+        if zc_remove_service_sub(mut zc, ty_domain) is .Some(sub) {
+            drop_service_sub(move sub)
+        }
+    }
+}
+
+priv fn zc_find_hostname_sub(zc: Zeroconf, hostname_lower: str) -> Option<u64> {
+    let view = zc.hostname_resolvers.view_linear()
+    for i in 0..view.len() {
+        if view[i].hostname_lower == hostname_lower {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn zc_has_hostname_resolver(zc: Zeroconf, hostname_lower: str) -> bool {
+    zc_find_hostname_sub(zc, hostname_lower) is .Some(_)
+}
+
+priv fn zc_hostname_live(zc: Zeroconf, hostname: str, sub_id: u64) -> bool {
+    let .Some(i) = zc_find_hostname_sub(zc, std.text.lower(hostname)) else { return false }
+    zc.hostname_resolvers.view_linear()[i].sub_id == sub_id
+}
+
+priv fn zc_clear_hostname_retransmissions(mut zc: Zeroconf, hostname_lower: str) {
+    zc.retransmissions.retain { r =>
+        if r.action is .ResolveHostname { hostname: h, .. } {
+            std.text.lower(h) != hostname_lower
+        } else {
+            true
+        }
+    }
+}
+
+priv fn zc_remove_hostname_sub(mut zc: Zeroconf, hostname_lower: str) -> Option<HostnameSub> {
+    zc_clear_hostname_retransmissions(mut zc, hostname_lower)
+    let .Some(idx) = zc_find_hostname_sub(zc, hostname_lower) else { return .None }
+    (try { zc.hostname_resolvers.swap_remove(idx)? }).ok()
+}
+
+priv fn zc_push_hostname(mut zc: Zeroconf, hostname: str, move event: HostnameResolutionEvent) {
+    let key = std.text.lower(hostname)
+    let .Some(idx) = zc_find_hostname_sub(zc, key) else { return }
+    let res = zc.hostname_resolvers.view_linear()[idx].sink.try_send(move event)
+    // Match upstream keepsimple1/mdns-sd: close and remove on both Closed and Full.
+    if res is .Err(_) {
+        if zc_remove_hostname_sub(mut zc, key) is .Some(sub) {
+            drop_hostname_sub(move sub)
+        }
+    }
+}
+
+priv fn zc_expire_hostname_resolvers(mut zc: Zeroconf, now_ns: u64) {
+    let expired: Vec<str> = []
+    let view = zc.hostname_resolvers.view_linear()
+    for i in 0..view.len() {
+        if view[i].timeout_ns is .Some(t) && now_ns >= t {
+            expired.push(view[i].hostname_lower.clone())
+        }
+    }
+    for host in expired {
+        if zc_remove_hostname_sub(mut zc, host) is .Some(sub) {
+            let _ = sub.sink.try_send(.SearchTimeout(host.clone()))
+            let _ = sub.sink.try_send(.SearchStopped(host.clone()))
+            drop_hostname_sub(move sub)
+        }
+    }
+}
+
+priv fn zc_send_query(mut zc: Zeroconf, name: str, qtype: RRType) needs { MdnsNet, std.sys.Clock } {
+    zc_send_query_vec(mut zc, [(name.clone(), qtype)])
+}
+
+priv fn zc_send_query_on_intf(mut zc: Zeroconf, name: str, qtype: RRType, intf: MyIntf) needs { MdnsNet } {
+    let out = DnsOutgoing.new(FLAGS_QR_QUERY)
+    out.add_question(name.clone(), qtype)
+    let invalid: Vec<NetInterface> = []
+    if zc.ipv4_fd is .Some(fd4) {
+        let r = try { send_dns_outgoing(out, intf, fd4, true, zc.port, .None, .None)? }
+        if r is .Err(IntfAddrInvalid { iface }) { invalid.push(move iface) }
+    }
+    if zc.ipv6_fd is .Some(fd6) {
+        let r = try { send_dns_outgoing(out, intf, fd6, false, zc.port, .None, .None)? }
+        if r is .Err(IntfAddrInvalid { iface }) { invalid.push(move iface) }
+    }
+    if !invalid.is_empty() {
+        zc_queue_invalid_intfs(mut zc, move invalid)
+    }
+}
+
+priv fn zc_send_query_vec(mut zc: Zeroconf, questions: [(str, RRType)]) needs { MdnsNet, std.sys.Clock } {
+    let out = DnsOutgoing.new(FLAGS_QR_QUERY)
+    let now_ns = std.sys.Clock.now()
+
+    for q in questions {
+        out.add_question(q.0.clone(), q.1)
+        let known = zc.cache.get_known_answers(q.0, q.1, now_ns)
+        for rec in move known {
+            let ka = move rec
+            ka.update_ttl(now_ns)
+            out.add_answer_record(move ka)
+        }
+    }
+
+    let invalid: Vec<NetInterface> = []
+    zc.my_intfs.for_each { _, intf =>
+        if zc.ipv4_fd is .Some(fd4) {
+            let r = try { send_dns_outgoing(out, intf, fd4, true, zc.port, .None, .None)? }
+            if r is .Err(IntfAddrInvalid { iface }) { invalid.push(move iface) }
+        }
+        if zc.ipv6_fd is .Some(fd6) {
+            let r = try { send_dns_outgoing(out, intf, fd6, false, zc.port, .None, .None)? }
+            if r is .Err(IntfAddrInvalid { iface }) { invalid.push(move iface) }
+        }
+    }
+    if !invalid.is_empty() {
+        zc_queue_invalid_intfs(mut zc, move invalid)
+    }
+}
+
+priv fn zc_query_unresolved(mut zc: Zeroconf, instance: str) -> bool needs { MdnsNet, std.sys.Clock } {
+    if !valid_instance_name(instance) {
+        return false
+    }
+    if zc.cache.get_srv(instance) is .Some(records) {
+        for r in records.view_of() {
+            if r.record.srv_host() is .Some(h) {
+                let host = h.to_owned()
+                if zc.cache.get_addr(host) is .None {
+                    zc_send_query_vec(mut zc, [(host.clone(), RRType.A), (move host, RRType.AAAA)])
+                    return true
+                }
+            }
+        }
+        false
+    } else {
+        zc_send_query_vec(mut zc, [(instance.clone(), RRType.SRV), (instance.clone(), RRType.TXT)])
+        true
+    }
+}
+
+priv fn zc_query_unresolved_instances(mut zc: Zeroconf, ty_domain: str) needs { MdnsNet, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let instances: Set<str> = Set.new()
+    if zc.cache.get_ptr(ty_domain) is .Some(records) {
+        for r in records.view_of() {
+            if !r.record.expires_soon(now_ns) {
+                if r.record.ptr_alias() is .Some(a) {
+                    let _ = instances.insert(a.to_owned())
+                }
+            }
+        }
+    }
+    for inst in instances.items_view() {
+        if !zc.resolved.contains(std.text.lower(inst)) {
+            let _ = zc_query_unresolved(mut zc, inst)
+        }
+    }
+}
+
+priv fn zc_add_pending_resolve(mut zc: Zeroconf, move instance: str) needs { std.sys.Clock } {
+    let lower = std.text.lower(instance)
+    if !zc.pending_resolves.contains(lower) {
+        let next_ns = sat_add_u64(std.sys.Clock.now(), RESOLVE_RETRY_BASE_MILLIS * NS_PER_MS)
+        zc_add_retransmission(mut zc, next_ns, .Resolve { instance: move instance, try_count: 1 })
+        let _ = zc.pending_resolves.insert(move lower)
+    }
+}
+
+priv fn zc_resolve_service_from_cache(
+    zc: Zeroconf,
+    browsed: str,
+    fullname: str,
+    now_ns: u64,
+) -> ResolvedService {
+    let (primary_type, sub_ty_domain) = split_sub_domain(browsed)
+    let live_subtypes = if zc_wants_subtypes(zc, browsed) {
+        zc.cache.live_subtypes(primary_type, fullname, now_ns)
+    } else {
+        Set.new()
+    }
+
+    let host = ""
+    let port: u16 = 0
+    if zc.cache.get_srv(fullname) is .Some(recs) {
+        for r in recs.view_of() {
+            if !r.record.expires_soon(now_ns) {
+                if r.record.data is .Srv { host: h, port: p, .. } {
+                    host = h.clone()
+                    port = p
+                    break
+                }
+            }
+        }
+    }
+
+    let txt_properties = TxtProperties.new()
+    if zc.cache.get_txt(fullname) is .Some(recs) {
+        for r in recs.view_of() {
+            if !r.record.expires_soon(now_ns) {
+                if r.record.txt_bytes() is .Some(bytes) {
+                    txt_properties = TxtProperties.from_bytes(bytes)
+                    break
+                }
+            }
+        }
+    }
+
+    let addresses: Set<ScopedIp> = Set.new()
+    if !host.is_empty() {
+        if zc.cache.get_addr(host) is .Some(recs) {
+            for item in recs.view_of() {
+                if item.record.expires_soon(now_ns) {
+                    continue
+                }
+                if item.record.address_scoped() is .Some(scoped) {
+                    match move scoped {
+                        .V4(v4) => {
+                            // Merge interface_ids if same IPv4 address already present.
+                            let existing_opt: Option<ScopedIp> = .None
+                            for cur in addresses.items_view() {
+                                if cur.to_ip_addr() == .V4(v4.addr) {
+                                    existing_opt = .Some(cur.clone())
+                                    break
+                                }
+                            }
+                            if existing_opt is .Some(existing) {
+                                let _ = addresses.remove(existing)
+                                match move existing {
+                                    .V4(ev4) => {
+                                        for id in v4.interface_ids {
+                                            ev4.add_interface_id(id.clone())
+                                        }
+                                        let _ = addresses.insert(.V4(move ev4))
+                                    }
+                                    .V6(ev6) => {
+                                        let _ = addresses.insert(.V6(move ev6))
+                                    }
+                                }
+                            } else {
+                                let _ = addresses.insert(.V4(move v4))
+                            }
+                        }
+                        .V6(v6) => {
+                            let _ = addresses.insert(.V6(move v6))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ResolvedService {
+        ty_domain: browsed.clone(),
+        sub_ty_domain: move sub_ty_domain,
+        fullname: fullname.clone(),
+        host: move host,
+        port,
+        addresses: move addresses,
+        txt_properties: move txt_properties,
+        live_subtypes: move live_subtypes,
+    }
+}
+
+priv fn zc_query_cache_for_service(
+    mut zc: Zeroconf,
+    ty_domain: str,
+    sub_id: u64,
+    now_ns: u64,
+) needs { std.sys.Clock } {
+    let aliases: Set<str> = Set.new()
+    if zc.cache.get_ptr(ty_domain) is .Some(recs) {
+        for r in recs.view_of() {
+            if !r.record.expires_soon(now_ns) {
+                if r.record.ptr_alias() is .Some(a) {
+                    let _ = aliases.insert(a.to_owned())
+                }
+            }
+        }
+    }
+
+    for alias in aliases.items_view() {
+        let resolved = zc_resolve_service_from_cache(zc, ty_domain, alias, now_ns)
+        let is_valid = resolved.is_valid()
+        zc_push_service(mut zc, ty_domain, .ServiceFound {
+            ty_domain: ty_domain.clone(),
+            fullname: alias.clone(),
+        })
+        if !zc_service_live(zc, ty_domain, sub_id) {
+            return
+        }
+        if is_valid {
+            zc_push_service(mut zc, ty_domain, .ServiceResolved(move resolved))
+            if !zc_service_live(zc, ty_domain, sub_id) {
+                return
+            }
+            let alias_lower = std.text.lower(alias)
+            let _ = zc.pending_resolves.remove(alias_lower)
+            let _ = zc.resolved.insert(move alias_lower)
+        } else {
+            zc_add_pending_resolve(mut zc, alias.clone())
+        }
+    }
+}
+
+priv fn zc_query_cache_for_hostname(mut zc: Zeroconf, hostname: str, sub_id: u64, now_ns: u64) {
+    let addr_map = zc.cache.get_addresses_for_host(hostname, now_ns)
+    let names = addr_map.keys()
+    for name in names {
+        if addr_map.remove(name) is .Some(addrs) {
+            zc_push_hostname(mut zc, hostname, .AddressesFound {
+                hostname: name.clone(),
+                addresses: move addrs,
+            })
+            if !zc_hostname_live(zc, hostname, sub_id) {
+                return
+            }
+        }
+    }
+}
+
+priv struct InstanceChange {
+    ty: RRType
+    name: str
+}
+
+priv fn zc_watched_subtype_ptr(
+    zc: Zeroconf,
+    watched: Set<str>,
+    record: DnsRecord,
+    now_ns: u64,
+) -> Option<(str, str, bool)> {
+    if watched.is_empty() || record.get_type() != .PTR {
+        return .None
+    }
+    let rec_name = record.get_name().to_owned()
+    let (ty, sub_opt) = split_sub_domain(rec_name)
+    let ty_lower = std.text.lower(ty)
+    if sub_opt is .None || !watched.contains(ty_lower) {
+        return .None
+    }
+    let .Some(alias_view) = record.ptr_alias() else { return .None }
+    let instance = alias_view.to_owned()
+    let .Some(recs) = zc.cache.get_ptr(rec_name) else { return .None }
+    let has_match = for r in recs.view_of() {
+        if r.record.matches(record) { break true }
+    } else {
+        false
+    }
+    if !has_match {
+        return .None
+    }
+    let live = zc.cache.has_live_ptr(rec_name, instance, now_ns)
+    .Some((move ty_lower, move instance, live))
+}
+
+priv fn zc_resolve_subtype_changes(mut zc: Zeroconf, changes: Set<(str, str)>) needs { std.sys.Clock } {
+    if changes.is_empty() {
+        return
+    }
+    let now_ns = std.sys.Clock.now()
+    let browsed_list: Vec<str> = []
+    let view = zc.service_queriers.view_linear()
+    for i in 0..view.len() {
+        if view[i].options.live_subtypes {
+            browsed_list.push(view[i].ty_domain.clone())
+        }
+    }
+
+    for browsed in browsed_list {
+        let primary_type = std.text.lower(split_sub_domain(browsed).0)
+        for pair in changes.items_view() {
+            if std.text.lower(pair.0) != primary_type { continue }
+            let listed = zc.cache.has_live_ptr(browsed, pair.1, now_ns)
+            if !listed { continue }
+            let resolved = zc_resolve_service_from_cache(zc, browsed, pair.1, now_ns)
+            if resolved.is_valid() {
+                zc_push_service(mut zc, browsed, .ServiceResolved(move resolved))
+            }
+        }
+    }
+}
+
+priv fn zc_resolve_updated_instances(mut zc: Zeroconf, updated_instances: Set<str>) needs { std.sys.Clock } {
+    if updated_instances.is_empty() {
+        return
+    }
+    let updated_lower: Set<str> = Set.new()
+    for u in updated_instances.items_view() {
+        let _ = updated_lower.insert(std.text.lower(u))
+    }
+
+    let now_ns = std.sys.Clock.now()
+    let newly_resolved: Set<str> = Set.new()
+    let newly_unresolved: Set<str> = Set.new()
+    let removed_instances: Map<str, Set<str>> = Map.new()
+    let deliver: Vec<(str, ServiceEvent)> = []
+
+    let browsed_domains: Vec<str> = []
+    let sq_view = zc.service_queriers.view_linear()
+    for i in 0..sq_view.len() {
+        browsed_domains.push(sq_view[i].ty_domain.clone())
+    }
+
+    for ty_domain in browsed_domains {
+        let checked: Set<str> = Set.new()
+        let ptr_aliases: Vec<str> = []
+        if zc.cache.get_ptr(ty_domain) is .Some(recs) {
+            for r in recs.view_of() {
+                if !r.record.expires_soon(now_ns) {
+                    if r.record.ptr_alias() is .Some(a) {
+                        ptr_aliases.push(a.to_owned())
+                    }
+                }
+            }
+        }
+        for inst in ptr_aliases {
+            let inst_lower = std.text.lower(inst)
+            if !updated_lower.contains(inst_lower) || !checked.insert(inst_lower.clone()) {
+                continue
+            }
+            let resolved = zc_resolve_service_from_cache(zc, ty_domain, inst, now_ns)
+            if resolved.is_valid() {
+                let _ = newly_resolved.insert(move inst_lower)
+                deliver.push((ty_domain.clone(), .ServiceResolved(move resolved)))
+            } else {
+                if zc.resolved.contains(inst_lower) {
+                    let ty_key = std.text.lower(ty_domain)
+                    let set = removed_instances.remove(ty_key) ?? Set.new()
+                    let _ = set.insert(inst.clone())
+                    removed_instances.insert(move ty_key, move set)
+                }
+                let _ = newly_unresolved.insert(inst.clone())
+            }
+        }
+    }
+
+    for item in move deliver {
+        zc_push_service(mut zc, item.0, move item.1)
+    }
+    for inst_lower in newly_resolved.items_view() {
+        let _ = zc.pending_resolves.remove(inst_lower)
+        let _ = zc.resolved.insert(inst_lower.clone())
+    }
+    for inst in newly_unresolved.items_view() {
+        zc_add_pending_resolve(mut zc, inst.clone())
+    }
+    if !removed_instances.is_empty() {
+        zc_notify_service_removal(mut zc, move removed_instances)
+    }
+}
+
+priv fn zc_notify_service_removal(mut zc: Zeroconf, move expired: Map<str, Set<str>>) {
+    expired.for_each { _, instances =>
+        for inst in instances.items_view() {
+            let _ = zc.resolved.remove(std.text.lower(inst))
+        }
+    }
+    let domains: Vec<str> = []
+    let view = zc.service_queriers.view_linear()
+    for i in 0..view.len() {
+        domains.push(view[i].ty_domain.clone())
+    }
+    for ty_domain in domains {
+        if expired.get_view(std.text.lower(ty_domain)) is .Some(instances) {
+            for inst in instances.items_view() {
+                zc_push_service(mut zc, ty_domain, .ServiceRemoved {
+                    ty_domain: ty_domain.clone(),
+                    fullname: inst.clone(),
+                })
+            }
+        }
+    }
+}
+
+priv fn zc_evict_expired_services(mut zc: Zeroconf, now_ns: u64) needs { std.sys.Clock } {
+    let watched = zc_subtype_watched_types(zc)
+    let subtype_changes = if watched.is_empty() {
+        Set.new()
+    } else {
+        zc.cache.expired_subtype_ptrs(now_ns)
+    }
+
+    let res = zc.cache.evict_expired_services(now_ns)
+    if !res.removed_instances.is_empty() {
+        zc_notify_service_removal(mut zc, move res.removed_instances)
+    }
+    zc_resolve_updated_instances(mut zc, res.modified_instances)
+    subtype_changes.retain { pair => !res.modified_instances.contains(pair.1) }
+    zc_resolve_subtype_changes(mut zc, subtype_changes)
+}
+
+priv fn zc_handle_response(mut zc: Zeroconf, move msg: DnsIncoming, if_index: u32) needs {
+    std.sys.Clock, std.sys.Random
+} {
+    let now_ns = std.sys.Clock.now()
+    let removed_ptrs: Vec<(str, str)> = []
+
+    let filter_expired = fn_filter_expired_records(mut zc.cache, move msg.answers, if_index, now_ns, mut removed_ptrs)
+    msg.answers = move filter_expired
+    let filter_auth = fn_filter_expired_records(mut zc.cache, move msg.authorities, if_index, now_ns, mut removed_ptrs)
+    msg.authorities = move filter_auth
+    let filter_addi = fn_filter_expired_records(mut zc.cache, move msg.additional, if_index, now_ns, mut removed_ptrs)
+    msg.additional = move filter_addi
+
+    let watched = zc_subtype_watched_types(zc)
+    let subtype_changes: Set<(str, str)> = Set.new()
+    for pair in move removed_ptrs {
+        let _ = zc.resolved.remove(std.text.lower(pair.1))
+        let (ty, sub_opt) = split_sub_domain(pair.0)
+        if sub_opt is .Some(_) && watched.contains(std.text.lower(ty)) {
+            let _ = subtype_changes.insert((std.text.lower(ty), pair.1.clone()))
+        }
+        zc_push_service(mut zc, pair.0, .ServiceRemoved {
+            ty_domain: pair.0.clone(),
+            fullname: pair.1.clone(),
+        })
+    }
+
+    // Conflict detection against probing local services.
+    zc_conflict_handler(mut zc, msg, if_index, now_ns)
+
+    // Determine whether message is relevant to active queriers.
+    let is_for_us = zc.accept_unsolicited
+    if !is_for_us {
+        for ans in msg.answers {
+            let ty = ans.get_type()
+            let name = ans.get_name().to_owned()
+            if ty == .PTR {
+                let primary = split_sub_domain(name).0
+                if zc_has_service_querier(zc, name) || zc_has_service_querier(zc, primary) {
+                    is_for_us = true
+                    break
+                }
+            } else if ty == .A || ty == .AAAA {
+                let lower = std.text.lower(name)
+                if zc_has_hostname_resolver(zc, lower) || !zc.cache.get_instances_on_host(name).is_empty() {
+                    is_for_us = true
+                    break
+                }
+            } else if ty == .SRV || ty == .TXT {
+                let lower = std.text.lower(name)
+                let (_, rest) = split_first_label(name)
+                let ty_dom = if rest.starts_with(".") { rest[1..rest.len()].clone() } else { rest }
+                if zc.pending_resolves.contains(lower)
+                    || zc.cache.has_ptr_for_instance(name)
+                    || zc_has_service_or_subtype_querier(zc, ty_dom)
+                {
+                    is_for_us = true
+                    break
+                }
+            } else if ty == .NSEC {
+                let lower = std.text.lower(name)
+                if zc_has_hostname_resolver(zc, lower)
+                    || !zc.cache.get_instances_on_host(name).is_empty()
+                    || zc.pending_resolves.contains(lower)
+                    || zc.cache.has_ptr_for_instance(name)
+                {
+                    is_for_us = true
+                    break
+                }
+            }
+        }
+    }
+
+    let .Some(my_intf_copy) = zc.my_intfs.get_cloned(if_index) else { return }
+
+    let changes: Vec<InstanceChange> = []
+    let timers: Vec<u64> = []
+    let found: Vec<(str, ServiceEvent)> = []
+
+    let all_recs = msg.into_all_records()
+    for record in move all_recs {
+        let subtype_before = zc_watched_subtype_ptr(zc, watched, record, now_ns)
+        let added_opt = zc.cache.add_or_update(my_intf_copy, move record, mut timers, is_for_us, now_ns)
+        if added_opt is .Some(res) {
+            timers.push(res.record.get_expire_time())
+            timers.push(res.record.get_refresh_time())
+            if res.is_new {
+                let ty = res.record.get_type()
+                let name = res.record.get_name().to_owned()
+                if ty == .PTR && res.record.get_ttl() > 1 {
+                    if zc_has_service_querier(zc, name) {
+                        timers.push(res.record.get_refresh_time())
+                    }
+                    if res.record.ptr_alias() is .Some(alias_view) {
+                        let alias = alias_view.to_owned()
+                        found.push((name.clone(), .ServiceFound {
+                            ty_domain: move name,
+                            fullname: alias.clone(),
+                        }))
+                        changes.push(InstanceChange { ty, name: move alias })
+                    }
+                } else if ty != .PTR {
+                    changes.push(InstanceChange { ty, name: move name })
+                }
+            } else {
+                if subtype_before is .Some((ty, inst, was_live)) {
+                    let rec_name = res.record.get_name().to_owned()
+                    if was_live != zc.cache.has_live_ptr(rec_name, inst, now_ns) {
+                        let _ = subtype_changes.insert((move ty, move inst))
+                    }
+                }
+            }
+        }
+    }
+
+    for item in move found {
+        zc_push_service(mut zc, item.0, move item.1)
+    }
+    for t in timers {
+        zc_add_timer(mut zc, t)
+    }
+
+    // Notify hostname resolvers of new live A/AAAA records.
+    for change in changes {
+        if change.ty == .A || change.ty == .AAAA {
+            let addr_map = zc.cache.get_addresses_for_host(change.name, now_ns)
+            let keys = addr_map.keys()
+            for host_name in keys {
+                if addr_map.remove(host_name) is .Some(addrs) {
+                    zc_push_hostname(mut zc, change.name, .AddressesFound {
+                        hostname: host_name.clone(),
+                        addresses: move addrs,
+                    })
+                }
+            }
+        }
+    }
+
+    // Resolve affected service instances.
+    let updated_instances: Set<str> = Set.new()
+    for change in move changes {
+        match change.ty {
+            .PTR | .SRV | .TXT => {
+                let _ = updated_instances.insert(move change.name)
+            }
+            .A | .AAAA => {
+                let insts = zc.cache.get_instances_on_host(change.name)
+                for inst in move insts {
+                    let _ = updated_instances.insert(move inst)
+                }
+            }
+            _ => ()
+        }
+    }
+
+    zc_resolve_updated_instances(mut zc, updated_instances)
+    subtype_changes.retain { pair => !updated_instances.contains(pair.1) }
+    zc_resolve_subtype_changes(mut zc, subtype_changes)
+}
+
+priv fn fn_filter_expired_records(
+    mut cache: DnsCache,
+    move records: Vec<DnsRecord>,
+    if_index: u32,
+    now_ns: u64,
+    mut removed_ptrs: Vec<(str, str)>,
+) -> Vec<DnsRecord> {
+    let kept: Vec<DnsRecord> = []
+    for rec in move records {
+        if !rec.is_expired(now_ns) {
+            kept.push(move rec)
+        } else {
+            if cache.remove(rec, if_index) {
+                if rec.ptr_alias() is .Some(alias) {
+                    removed_ptrs.push((rec.get_name().to_owned(), alias.to_owned()))
+                }
+            }
+        }
+    }
+    kept
+}
+
+priv fn zc_refresh_active_services(mut zc: Zeroconf) needs { MdnsNet, std.sys.Clock } {
+    let query_ptr_count: i64 = 0
+    let query_srv_count: i64 = 0
+    let query_addr_count: i64 = 0
+    let new_timers: Set<u64> = Set.new()
+    let now_ns = std.sys.Clock.now()
+
+    let domains: Vec<str> = []
+    let view = zc.service_queriers.view_linear()
+    for i in 0..view.len() {
+        domains.push(view[i].ty_domain.clone())
+    }
+
+    for ty_domain in domains {
+        let ptr_timers = zc.cache.refresh_due_ptr(ty_domain, now_ns)
+        if !ptr_timers.is_empty() {
+            zc_send_query(mut zc, ty_domain, .PTR)
+            query_ptr_count += 1
+            for t in ptr_timers.items_view() {
+                let _ = new_timers.insert(t)
+            }
+        }
+
+        let (instances, srv_timers) = zc.cache.refresh_due_srv_txt(ty_domain, now_ns)
+        let inst_keys = instances.keys()
+        for inst in inst_keys {
+            if instances.remove(inst) is .Some(types) {
+                let qv: Vec<(str, RRType)> = []
+                for ty in types {
+                    qv.push((inst.clone(), ty))
+                }
+                zc_send_query_vec(mut zc, qv)
+                query_srv_count += 1
+            }
+        }
+        for t in srv_timers.items_view() {
+            let _ = new_timers.insert(t)
+        }
+
+        let (hostnames, addr_timers) = zc.cache.refresh_due_hosts(ty_domain, now_ns)
+        for host in hostnames.items_view() {
+            zc_send_query_vec(mut zc, [(host.clone(), RRType.A), (host.clone(), RRType.AAAA)])
+            query_addr_count += 2
+        }
+        for t in addr_timers.items_view() {
+            let _ = new_timers.insert(t)
+        }
+    }
+
+    for t in new_timers.items_view() {
+        zc_add_timer(mut zc, t)
+    }
+    zc_increase_counter(mut zc, .CacheRefreshPTR, query_ptr_count)
+    zc_increase_counter(mut zc, .CacheRefreshSrvTxt, query_srv_count)
+    zc_increase_counter(mut zc, .CacheRefreshAddr, query_addr_count)
+}
+
+priv fn zc_exec_browse_initial(
+    mut zc: Zeroconf,
+    move ty_domain: str,
+    sub_id: u64,
+    cache_only: bool,
+    move sink: std.sync.Sink<ServiceEvent>,
+    options: BrowseOptions,
+) needs { std.sys.Clock, std.sys.Random } {
+    let started_msg = "$ty_domain on ${zc_format_intfs_summary(zc)}"
+    if sink.try_send(.SearchStarted(move started_msg)) is .Err(_) {
+        std.sync.Sink.release(move sink)
+        return
+    }
+
+    let now_ns = std.sys.Clock.now()
+    if cache_only {
+        // Snapshot cached services without disturbing any live browse subscription
+        // and without scheduling network queries.
+        let aliases: Set<str> = Set.new()
+        if zc.cache.get_ptr(ty_domain) is .Some(recs) {
+            for r in recs.view_of() {
+                if !r.record.expires_soon(now_ns) {
+                    if r.record.ptr_alias() is .Some(a) {
+                        let _ = aliases.insert(a.to_owned())
+                    }
+                }
+            }
+        }
+        let closed = for alias in aliases.items_view() {
+            let resolved = zc_resolve_service_from_cache(zc, ty_domain, alias, now_ns)
+            let is_valid = resolved.is_valid()
+            if sink.try_send(.ServiceFound {
+                ty_domain: ty_domain.clone(),
+                fullname: alias.clone(),
+            }) is .Err(.Closed { .. }) {
+                break true
+            }
+            if is_valid {
+                if sink.try_send(.ServiceResolved(move resolved)) is .Err(.Closed { .. }) {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !closed {
+            let _ = sink.try_send(.SearchStopped(ty_domain.clone()))
+        }
+        std.sync.Sink.release(move sink)
+        return
+    }
+
+    if zc_remove_service_sub(mut zc, ty_domain) is .Some(old) {
+        drop_service_sub(move old)
+    }
+    zc.service_queriers.push_linear(ServiceSub {
+        ty_domain: ty_domain.clone(),
+        sub_id,
+        sink: move sink,
+        options,
+    })
+
+    zc_query_cache_for_service(mut zc, ty_domain, sub_id, now_ns)
+    if !zc_service_live(zc, ty_domain, sub_id) {
+        return
+    }
+
+    let jitter_ms = random_u64_range(INITIAL_QUERY_DELAY_MIN_MILLIS, INITIAL_QUERY_DELAY_MAX_MILLIS)
+    zc_add_retransmission(
+        mut zc,
+        sat_add_u64(now_ns, jitter_ms * NS_PER_MS),
+        .Browse { ty_domain: move ty_domain, next_delay: 1, sub_id, options },
+    )
+}
+
+priv fn zc_exec_browse_repeat(
+    mut zc: Zeroconf,
+    move ty_domain: str,
+    next_delay: u32,
+    sub_id: u64,
+    options: BrowseOptions,
+) needs { MdnsNet, std.sys.Clock } {
+    if !zc_service_live(zc, ty_domain, sub_id) {
+        return
+    }
+    let started_msg = "$ty_domain on ${zc_format_intfs_summary(zc)}"
+    zc_push_service(mut zc, ty_domain, .SearchStarted(move started_msg))
+    if !zc_service_live(zc, ty_domain, sub_id) {
+        return
+    }
+
+    zc_send_query(mut zc, ty_domain, .PTR)
+    zc_query_unresolved_instances(mut zc, ty_domain)
+    zc_increase_counter(mut zc, .Browse, 1)
+
+    let now_ns = std.sys.Clock.now()
+    let next_ns = sat_add_u64(now_ns, next_delay.to_u64() * NS_PER_SEC)
+    let doubled = next_delay * 2
+    let delay: u32 = if doubled > 3600 { 3600 } else { doubled }
+    zc_add_retransmission(mut zc, next_ns, .Browse {
+        ty_domain: move ty_domain,
+        next_delay: delay,
+        sub_id,
+        options,
+    })
+}
+
+priv fn zc_exec_resolve_hostname_initial(
+    mut zc: Zeroconf,
+    move hostname: str,
+    sub_id: u64,
+    move sink: std.sync.Sink<HostnameResolutionEvent>,
+    timeout_ms: Option<u64>,
+) needs { std.sys.Clock, std.sys.Random } {
+    let started_msg = "$hostname on ${zc_format_intfs_summary(zc)}"
+    if sink.try_send(.SearchStarted(move started_msg)) is .Err(_) {
+        std.sync.Sink.release(move sink)
+        return
+    }
+    let lower = std.text.lower(hostname)
+    if zc_remove_hostname_sub(mut zc, lower) is .Some(old) {
+        drop_hostname_sub(move old)
+    }
+
+    let now_ns = std.sys.Clock.now()
+    let timeout_ns: Option<u64> = if timeout_ms is .Some(ms) {
+        let t = sat_add_u64(now_ns, sat_ms_to_ns(ms))
+        zc_add_timer(mut zc, t)
+        .Some(t)
+    } else {
+        .None
+    }
+    zc.hostname_resolvers.push_linear(HostnameSub {
+        hostname_lower: move lower,
+        sub_id,
+        sink: move sink,
+        timeout_ns,
+    })
+
+    zc_query_cache_for_hostname(mut zc, hostname, sub_id, now_ns)
+    if !zc_hostname_live(zc, hostname, sub_id) {
+        return
+    }
+
+    let jitter_ms = random_u64_range(INITIAL_QUERY_DELAY_MIN_MILLIS, INITIAL_QUERY_DELAY_MAX_MILLIS)
+    zc_add_retransmission(
+        mut zc,
+        sat_add_u64(now_ns, jitter_ms * NS_PER_MS),
+        .ResolveHostname { hostname: move hostname, next_delay: 1, sub_id },
+    )
+}
+
+priv fn zc_exec_resolve_hostname_repeat(
+    mut zc: Zeroconf,
+    move hostname: str,
+    next_delay: u32,
+    sub_id: u64,
+) needs { MdnsNet, std.sys.Clock } {
+    if !zc_hostname_live(zc, hostname, sub_id) {
+        return
+    }
+    let started_msg = "$hostname on ${zc_format_intfs_summary(zc)}"
+    zc_push_hostname(mut zc, hostname, .SearchStarted(move started_msg))
+    if !zc_hostname_live(zc, hostname, sub_id) {
+        return
+    }
+
+    zc_send_query_vec(mut zc, [(hostname.clone(), RRType.A), (hostname.clone(), RRType.AAAA)])
+    zc_increase_counter(mut zc, .ResolveHostname, 1)
+
+    let now_ns = std.sys.Clock.now()
+    let next_ns = sat_add_u64(now_ns, next_delay.to_u64() * NS_PER_SEC)
+    let doubled = next_delay * 2
+    let delay: u32 = if doubled > 3600 { 3600 } else { doubled }
+
+    let within_timeout = true
+    let lower = std.text.lower(hostname)
+    if zc_find_hostname_sub(zc, lower) is .Some(idx) {
+        if zc.hostname_resolvers.view_linear()[idx].timeout_ns is .Some(t) {
+            within_timeout = next_ns < t
+        }
+    }
+    if within_timeout {
+        zc_add_retransmission(mut zc, next_ns, .ResolveHostname {
+            hostname: move hostname,
+            next_delay: delay,
+            sub_id,
+        })
+    }
+}

@@ -1,0 +1,43 @@
+namespace mdns_sd
+
+test "ip address parsing and subnet matching" {
+    let set = parse_ip_addrs("192.168.1.10, 127.0.0.1, ::1")?
+    assert set.len() == 3
+    assert set.contains(IpAddr.v4(192, 168, 1, 10))
+    assert set.contains(IpAddr.v4(127, 0, 0, 1))
+    assert set.contains(.V6(std.sys.Ipv6Addr.LOCALHOST))
+
+    let empty = parse_ip_addrs("")?
+    assert empty.is_empty()
+
+    let bad = try { parse_ip_addrs("not-an-ip")? }
+    assert bad is .Err(.ParseIpAddr(_))
+
+    let ifa = IfAddr.V4 {
+        ip: std.sys.Ipv4Addr.from_octets([192, 168, 1, 5]),
+        netmask: std.sys.Ipv4Addr.from_octets([255, 255, 255, 0]),
+    }
+    assert valid_ip_on_intf(IpAddr.v4(192, 168, 1, 99), ifa)
+    assert !valid_ip_on_intf(IpAddr.v4(192, 168, 2, 99), ifa)
+
+    let ll = std.sys.Ipv6Addr.from_octets([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5])
+    assert is_unicast_link_local(ll)
+    let scoped = ScopedIp.from_ip_and_intf(.V6(ll), InterfaceId { name: "en0", index: 4 })
+    assert scoped.text() == "fe80::5%en0"
+}
+
+test "get_ifaddrs clears KAME scope IDs on link-local IPv6 and skips zero if_index" {
+    provide { MdnsHost } {
+        let ifaces = MdnsNet.get_ifaddrs() catch { std.os.Errno { .. } => [] }
+        for iface in ifaces {
+            assert iface.index > 0
+            if iface.addr is .V6 { ip, .. } {
+                if is_unicast_link_local(ip) {
+                    let octs = ip.octets()
+                    assert octs[2] == 0
+                    assert octs[3] == 0
+                }
+            }
+        }
+    }
+}

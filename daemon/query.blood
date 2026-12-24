@@ -1,0 +1,251 @@
+namespace mdns_sd
+
+priv fn zc_conflict_handler(mut zc: Zeroconf, msg: DnsIncoming, if_index: u32, now_ns: u64) needs {
+    std.sys.Random
+} {
+    let .Some(my_intf) = zc.my_intfs.get_view(if_index) else { return }
+    let .Some(reg) = zc.dns_registry_map.remove(if_index) else { return }
+    for ans in msg.answers {
+        let jitter = random_u64_range(0, 250)
+        handle_answer_conflict(ans, my_intf, mut reg, mut zc.my_services, mut zc.timers, if_index, now_ns, jitter)
+    }
+    zc.dns_registry_map.insert(if_index, move reg)
+}
+
+priv fn is_qu_unicast_query(msg: DnsIncoming, legacy_querier: bool) -> bool {
+    if legacy_querier {
+        return false
+    }
+    let has_valid_q = false
+    for q in msg.questions {
+        if q.is_class_in_or_any() {
+            has_valid_q = true
+            if !q.entry.cache_flush {
+                return false
+            }
+        }
+    }
+    has_valid_q
+}
+
+priv fn zc_build_query_response(
+    mut zc: Zeroconf,
+    msg: DnsIncoming,
+    if_index: u32,
+    is_ipv4: bool,
+    unicast_reply: bool,
+    now_ns: u64,
+) -> (DnsOutgoing, bool) {
+    let out = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    let delayed = false
+
+    let .Some(intf) = zc.my_intfs.get_cloned(if_index) else { return (move out, false) }
+    let .Some(reg) = zc.dns_registry_map.remove(if_index) else { return (move out, false) }
+
+    for question in msg.questions {
+        if !question.is_class_in_or_any() {
+            continue
+        }
+        let qtype = question.entry.ty
+        let q_name = question.entry.name
+
+        if qtype == .PTR || qtype == .ANY {
+            let answers_before = out.answers_count()
+            zc.my_services.for_each { _, service =>
+                if service.get_status(if_index) != .Announced {
+                    return
+                }
+                if service.matches_type_or_subtype(q_name) {
+                    out.add_answer_with_additionals(msg, q_name, service, intf, reg, is_ipv4, now_ns)
+                } else if std.text.eq_ignore_ascii_case(q_name, META_QUERY) {
+                    let ptr = DnsRecord.new_pointer(
+                        q_name.clone(),
+                        .PTR,
+                        CLASS_IN,
+                        service.other_ttl,
+                        service.ty_domain.clone(),
+                        now_ns,
+                    )
+                    let _ = out.add_answer(msg, move ptr)
+                }
+            }
+            if out.answers_count() > answers_before && !unicast_reply && !msg.is_probe() {
+                delayed = true
+            }
+        }
+
+        if qtype != .PTR {
+            if qtype == .ANY && msg.is_probe() {
+                let _ = reg.probing.modify(std.text.lower(q_name)) { mut probe =>
+                    if probe.tiebreaking(msg, q_name, now_ns) is .Some(retry_ns) {
+                        zc.timers.push(retry_ns)
+                    }
+                }
+            }
+
+            if qtype == .A || qtype == .AAAA || qtype == .ANY || qtype == .SVCB || qtype == .HTTPS {
+                answer_hostname_question(zc.my_services, intf, question, reg, mut out, msg, now_ns)
+            }
+
+            let q_lower = std.text.lower(q_name)
+            let matched_service: Option<ServiceInfo> = .None
+            zc.my_services.for_each { k, svc =>
+                if std.text.lower(reg.resolve_name(k)) == q_lower {
+                    matched_service = .Some(svc.clone())
+                }
+            }
+            if matched_service is .Some(service) {
+                if service.get_status(if_index) == .Announced {
+                    let intf_addrs = if is_ipv4 {
+                        service.get_addrs_on_my_intf_v4(intf)
+                    } else {
+                        service.get_addrs_on_my_intf_v6(intf)
+                    }
+                    if !intf_addrs.is_empty() {
+                        add_answer_of_service(mut out, msg, q_name, service, qtype, intf_addrs, reg, now_ns)
+                    }
+                }
+            }
+        }
+    }
+
+    zc.dns_registry_map.insert(if_index, move reg)
+    (move out, delayed)
+}
+
+priv fn zc_handle_query(
+    mut zc: Zeroconf,
+    move msg: DnsIncoming,
+    if_index: u32,
+    src_ip: IpAddr,
+    src_port: u16,
+    dst_ip: IpAddr,
+) needs { MdnsNet, std.sys.Clock, std.sys.Random } {
+    let is_ipv4 = src_ip.is_ipv4()
+    let legacy_querier = src_port != zc.port
+
+    let off_link = false
+    if zc.my_intfs.get_view(if_index) is .Some(intf) {
+        off_link = is_off_link_unicast(dst_ip, src_ip, intf.addrs)
+    } else {
+        return
+    }
+    if off_link {
+        return
+    }
+
+    let now_ns = std.sys.Clock.now()
+    let unicast_reply = legacy_querier || is_qu_unicast_query(msg, legacy_querier)
+    let (out, delayed) = zc_build_query_response(mut zc, msg, if_index, is_ipv4, unicast_reply, now_ns)
+    if delayed {
+        zc_increase_counter(mut zc, .KnownAnswerSuppression, out.known_answer_count)
+        let delay_ms = random_u64_range(SHARED_RESPONSE_DELAY_MIN_MILLIS, SHARED_RESPONSE_DELAY_MAX_MILLIS)
+        let next_ns = sat_add_u64(now_ns, delay_ms * NS_PER_MS)
+        zc.delayed_responses.push(DelayedResponse {
+            next_time_ns: next_ns,
+            query: move msg,
+            if_index,
+            is_ipv4,
+        })
+        zc_add_timer(mut zc, next_ns)
+        return
+    }
+
+    let ka_count = out.known_answer_count
+    if out.answers_count() > 0 {
+        zc_send_response(mut zc, mut out, msg, if_index, src_ip, src_port, now_ns)
+    }
+    zc_increase_counter(mut zc, .KnownAnswerSuppression, ka_count)
+}
+
+priv fn zc_send_response(
+    mut zc: Zeroconf,
+    mut out: DnsOutgoing,
+    msg: DnsIncoming,
+    if_index: u32,
+    src_ip: IpAddr,
+    src_port: u16,
+    now_ns: u64,
+) needs { MdnsNet } {
+    let is_ipv4 = src_ip.is_ipv4()
+    let fd_opt = if is_ipv4 { zc.ipv4_fd } else { zc.ipv6_fd }
+    let .Some(fd) = fd_opt else { return }
+    let .Some(intf) = zc.my_intfs.get_cloned(if_index) else { return }
+
+    out.set_id(msg.id)
+
+    let matched_source: Option<IfAddr> = .None
+    for ifa in intf.addrs.items_view() {
+        if valid_ip_on_intf(src_ip, ifa) {
+            matched_source = .Some(ifa)
+            break
+        }
+    }
+
+    let legacy_querier = src_port != zc.port
+    let qu_unicast = is_qu_unicast_query(msg, legacy_querier)
+    let unicast_dest: Option<(IpAddr, u16)> = if legacy_querier || qu_unicast {
+        .Some((src_ip, src_port))
+    } else {
+        .None
+    }
+
+    if legacy_querier {
+        for q in msg.questions {
+            if q.is_class_in_or_any() {
+                out.add_question_from(q)
+            }
+        }
+        out.update_records_for_legacy_unicast()
+        out.set_multicast(false)
+    } else if !qu_unicast {
+        let window_ms = if msg.is_probe() {
+            PROBE_DEFENSE_RATE_LIMIT_MILLIS
+        } else {
+            MULTICAST_RATE_LIMIT_MILLIS
+        }
+        let _ = zc.dns_registry_map.modify(if_index) { mut reg =>
+            reg.apply_multicast_rate_limit(mut out, now_ns, is_ipv4, window_ms * NS_PER_MS)
+        }
+    }
+
+    if out.answers_count() > 0 {
+        let send_res = try {
+            send_dns_outgoing(out, intf, fd, is_ipv4, zc.port, matched_source, unicast_dest)?
+        }
+        if send_res is .Err(IntfAddrInvalid { iface }) {
+            zc_queue_invalid_intfs(mut zc, [move iface])
+        }
+        zc_increase_counter(mut zc, .Respond, 1)
+        zc_notify_monitors(mut zc, .Respond(intf.name.clone()))
+    }
+}
+
+priv fn zc_send_delayed_response(mut zc: Zeroconf, move resp: DelayedResponse) needs {
+    MdnsNet, std.sys.Clock
+} {
+    let now_ns = std.sys.Clock.now()
+    let (out, _) = zc_build_query_response(mut zc, resp.query, resp.if_index, resp.is_ipv4, false, now_ns)
+    if out.answers_count() == 0 {
+        return
+    }
+    out.set_id(resp.query.id)
+
+    let fd_opt = if resp.is_ipv4 { zc.ipv4_fd } else { zc.ipv6_fd }
+    let .Some(fd) = fd_opt else { return }
+
+    let _ = zc.dns_registry_map.modify(resp.if_index) { mut reg =>
+        reg.apply_multicast_rate_limit(mut out, now_ns, resp.is_ipv4, MULTICAST_RATE_LIMIT_MILLIS * NS_PER_MS)
+    }
+    if out.answers_count() == 0 {
+        return
+    }
+    let .Some(intf) = zc.my_intfs.get_cloned(resp.if_index) else { return }
+
+    let send_res = try { send_dns_outgoing(out, intf, fd, resp.is_ipv4, zc.port, .None, .None)? }
+    if send_res is .Err(IntfAddrInvalid { iface }) {
+        zc_queue_invalid_intfs(mut zc, [move iface])
+    }
+    zc_increase_counter(mut zc, .Respond, 1)
+    zc_notify_monitors(mut zc, .Respond(intf.name.clone()))
+}

@@ -1,0 +1,616 @@
+namespace mdns_sd
+
+priv const IPV4_SOCK_TOKEN: u64 = 4
+priv const IPV6_SOCK_TOKEN: u64 = 6
+priv const WAKER_TOKEN: u64 = 0xFFFF_FFFF_FFFF_FFFE
+
+@derive(Copy)
+priv struct DaemonOptionVal {
+    service_name_len_max: u8
+    ip_check_interval_ms: u64
+}
+
+priv enum DaemonOption {
+    ServiceNameLenMax(u8)
+    IpCheckInterval(u64)
+    MaxPacketSize { kinds: Vec<IfKind>, size: u64 }
+    EnableInterface(Vec<IfKind>)
+    DisableInterface(Vec<IfKind>)
+    MulticastLoopV4(bool)
+    MulticastLoopV6(bool)
+    AcceptUnsolicited(bool)
+    IncludeAppleP2P(bool)
+}
+
+priv linear enum Command {
+    Browse {
+        ty_domain: str
+        sub_id: u64
+        cache_only: bool
+        sink: std.sync.Sink<ServiceEvent>
+        options: BrowseOptions
+    }
+    ResolveHostname {
+        hostname: str
+        sub_id: u64
+        sink: std.sync.Sink<HostnameResolutionEvent>
+        timeout_ms: Option<u64>
+    }
+    Register(ServiceInfo)
+    Unregister {
+        fullname_lower: str
+        resp: std.sync.Sink<UnregisterStatus>
+    }
+    StopBrowse(str)
+    StopResolveHostname(str)
+    GetMetrics(std.sync.Sink<Metrics>)
+    GetStatus(std.sync.Sink<DaemonStatus>)
+    Monitor(std.sync.Sink<DaemonEvent>)
+    SetOption(DaemonOption)
+    GetOption(std.sync.Sink<DaemonOptionVal>)
+    Verify { instance_fullname: str, timeout_ms: u64 }
+    Exit(std.sync.Sink<DaemonStatus>)
+}
+
+priv fn drop_command(move cmd: Command) {
+    match move cmd {
+        .Browse { sink, .. } => std.sync.Sink.release(move sink)
+        .ResolveHostname { sink, .. } => std.sync.Sink.release(move sink)
+        .Register(_) => ()
+        .Unregister { resp, .. } => std.sync.Sink.release(move resp)
+        .StopBrowse(_) => ()
+        .StopResolveHostname(_) => ()
+        .GetMetrics(resp) => std.sync.Sink.release(move resp)
+        .GetStatus(resp) => std.sync.Sink.release(move resp)
+        .Monitor(resp) => std.sync.Sink.release(move resp)
+        .SetOption(_) => ()
+        .GetOption(resp) => std.sync.Sink.release(move resp)
+        .Verify { .. } => ()
+        .Exit(resp) => std.sync.Sink.release(move resp)
+    }
+}
+
+priv enum ScheduledAction {
+    Browse { ty_domain: str, next_delay: u32, sub_id: u64, options: BrowseOptions }
+    ResolveHostname { hostname: str, next_delay: u32, sub_id: u64 }
+    RegisterResend { fullname: str, if_index: u32 }
+    UnregisterResend { packet: Vec<u8>, if_index: u32, is_ipv4: bool }
+    Resolve { instance: str, try_count: u16 }
+    Verify { instance: str, timeout_ms: u64 }
+}
+
+priv struct ReRun {
+    next_time_ns: u64
+    action: ScheduledAction
+}
+
+priv struct DelayedResponse {
+    next_time_ns: u64
+    query: DnsIncoming
+    if_index: u32
+    is_ipv4: bool
+}
+
+priv linear struct ServiceSub {
+    ty_domain: str
+    sub_id: u64
+    sink: std.sync.Sink<ServiceEvent>
+    options: BrowseOptions
+}
+
+priv fn drop_service_sub(move sub: ServiceSub) {
+    let ServiceSub { sink, .. } = move sub
+    std.sync.Sink.release(move sink)
+}
+
+priv linear struct HostnameSub {
+    hostname_lower: str
+    sub_id: u64
+    sink: std.sync.Sink<HostnameResolutionEvent>
+    timeout_ns: Option<u64>
+}
+
+priv fn drop_hostname_sub(move sub: HostnameSub) {
+    let HostnameSub { sink, .. } = move sub
+    std.sync.Sink.release(move sink)
+}
+
+/// Client handle to an mDNS Service Daemon.
+///
+/// Clone/share across tasks with `ServiceDaemon.share(d)` and release with
+/// `ServiceDaemon.release(move d)`.
+pub linear struct ServiceDaemon {
+    priv sender: std.sync.Sink<Command>
+    priv waker: std.sys.Waker
+    priv next_sub_id: Shared<Atomic<u64>>
+}
+
+/// Owns the background event loop state for a `ServiceDaemon`.
+/// Run in a forked task with `DaemonRunner.run(move runner)`.
+pub linear struct DaemonRunner {
+    priv zc: Zeroconf
+    priv receiver: std.sync.Channel<Command>
+}
+
+priv fn enqueue_and_wake(
+    sender: std.sync.Sink<Command>,
+    waker: std.sys.Waker,
+    move cmd: Command,
+) fails { Error } {
+    let send_res = sender.try_send(move cmd)
+    match move send_res {
+        .Ok(()) => {
+            waker.wake()
+        }
+        .Err(.Full { item }) => {
+            drop_command(move item)
+            fail .Again
+        }
+        .Err(.Closed { item }) => {
+            drop_command(move item)
+            fail .DaemonShutdown
+        }
+    }
+}
+
+/// Creates a `(ServiceDaemon, DaemonRunner)` bound to the standard mDNS port (5353).
+pub fn ServiceDaemon.create() -> (ServiceDaemon, DaemonRunner) needs {
+    MdnsNet, std.sys.Poll
+} fails { Error } {
+    ServiceDaemon.create_with_port(MDNS_PORT)?
+}
+
+/// Creates a `(ServiceDaemon, DaemonRunner)` bound to a custom UDP `port`.
+pub fn ServiceDaemon.create_with_port(port: u16) -> (ServiceDaemon, DaemonRunner) needs {
+    MdnsNet, std.sys.Poll
+} fails { Error } {
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, path } => fail .Msg("failed to open poller: ${std.text.show(kind)} ($path)")
+    }
+    let waker_res = try { poller.waker(std.sys.Token { raw: WAKER_TOKEN })? }
+    let waker = match move waker_res {
+        .Ok(w) => move w
+        .Err(e) => {
+            let _ = try { std.sys.Poll.close(mut poller)? }
+            fail .Msg("failed to create waker: ${std.text.show(e.kind)} (${e.path})")
+        }
+    }
+
+    let v4_res = try { MdnsNet.open_multicast_socket(false, port)? }
+    let v6_res = try { MdnsNet.open_multicast_socket(true, port)? }
+
+    let ipv4_fd: Option<i32> = .None
+    let ipv4_err: Option<str> = .None
+    match v4_res {
+        .Ok(fd) => { ipv4_fd = .Some(fd) }
+        .Err(e) => { ipv4_err = .Some("open IPv4 socket on port $port failed: errno ${e.code}") }
+    }
+
+    let ipv6_fd: Option<i32> = .None
+    let ipv6_err: Option<str> = .None
+    match v6_res {
+        .Ok(fd) => { ipv6_fd = .Some(fd) }
+        .Err(e) => { ipv6_err = .Some("open IPv6 socket on port $port failed: errno ${e.code}") }
+    }
+
+    if ipv4_fd is .None && ipv6_fd is .None {
+        std.sys.Waker.release(move waker)
+        let _ = try { std.sys.Poll.close(mut poller)? }
+        let e4 = ipv4_err ?? "unknown"
+        let e6 = ipv6_err ?? "unknown"
+        fail .Msg("no mDNS socket on port $port: IPv4: $e4; IPv6: $e6")
+    }
+
+    let reg_ok = true
+    let reg_err = ""
+    if ipv4_fd is .Some(fd4) {
+        let r = try {
+            std.sys.Poll.register(mut poller, fd4, std.sys.Token { raw: IPV4_SOCK_TOKEN }, std.sys.Interest.of(.Readable))?
+        }
+        if r is .Err(e) {
+            reg_ok = false
+            reg_err = "failed to register IPv4 socket with poller: ${std.text.show(e.kind)}"
+        }
+    }
+    if reg_ok {
+        if ipv6_fd is .Some(fd6) {
+            let r = try {
+                std.sys.Poll.register(mut poller, fd6, std.sys.Token { raw: IPV6_SOCK_TOKEN }, std.sys.Interest.of(.Readable))?
+            }
+            if r is .Err(e) {
+                reg_ok = false
+                reg_err = "failed to register IPv6 socket with poller: ${std.text.show(e.kind)}"
+            }
+        }
+    }
+    if !reg_ok {
+        if ipv4_fd is .Some(fd4) { MdnsNet.close_fd(fd4) }
+        if ipv6_fd is .Some(fd6) { MdnsNet.close_fd(fd6) }
+        std.sys.Waker.release(move waker)
+        let _ = try { std.sys.Poll.close(mut poller)? }
+        fail .Msg(move reg_err)
+    }
+
+    let cmd_ch: std.sync.Channel<Command> = std.sync.Channel.new(100)
+    let client_sender = cmd_ch.sink()
+    let zc_waker = std.sys.Waker.share(waker)
+
+    let zc = zeroconf_new(
+        move zc_waker,
+        move poller,
+        ipv4_fd,
+        ipv6_fd,
+        SocketState { bind_error: move ipv4_err },
+        SocketState { bind_error: move ipv6_err },
+        port,
+    )
+
+    let daemon = ServiceDaemon {
+        sender: move client_sender,
+        waker: move waker,
+        next_sub_id: Shared.new_atomic<u64>(1),
+    }
+    let runner = DaemonRunner { zc: move zc, receiver: move cmd_ch }
+    (move daemon, move runner)
+}
+
+/// Runs `body` with a live `ServiceDaemon` on port 5353 in a structured task scope,
+/// shutting down cleanly on exit.
+@inline
+pub fn ServiceDaemon.with_daemon<R>(
+    body: ServiceDaemon -> R from { body } fails E,
+) -> R needs {
+    MdnsNet, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+} fails { Error, E } {
+    ServiceDaemon.with_port(MDNS_PORT, body)?
+}
+
+priv fn shutdown_and_release_daemon(move daemon: ServiceDaemon) {
+    let shut_res = try { daemon.shutdown()? }
+    match move shut_res {
+        .Ok(shut_ch) => {
+            let _ = shut_ch.recv_timeout(5 * NS_PER_SEC)
+            std.sync.Channel.release(move shut_ch)
+        }
+        .Err(_) => ()
+    }
+    ServiceDaemon.release(move daemon)
+}
+
+/// Releases a `DaemonRunner` without starting its event loop.
+pub fn DaemonRunner.close(move runner: DaemonRunner) needs { MdnsNet, std.sys.Poll } {
+    let DaemonRunner { zc, receiver } = move runner
+    std.sync.Channel.close_drain(move receiver) { move cmd => drop_command(move cmd) }
+    drop_zeroconf(move zc)
+}
+
+priv fn close_handoff(move handoff: std.sync.Channel<DaemonRunner>) needs { MdnsNet, std.sys.Poll } {
+    std.sync.Channel.close_drain(move handoff) { move r => DaemonRunner.close(move r) }
+}
+
+priv fn run_from_handoff(handoff: std.sync.Channel<DaemonRunner>) needs {
+    MdnsNet, std.sys.Poll, std.sys.Clock, std.sys.Random
+} {
+    let r_res = try { handoff.recv()? }
+    match move r_res {
+        .Ok(r) => DaemonRunner.run(move r)
+        .Err(_) => ()
+    }
+}
+
+/// Runs `body` with a live `ServiceDaemon` on `port` in a structured task scope,
+/// shutting down cleanly on exit.
+@inline
+pub fn ServiceDaemon.with_port<R>(
+    port: u16,
+    body: ServiceDaemon -> R from { body } fails E,
+) -> R needs {
+    MdnsNet, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+} fails { Error, E } {
+    let (daemon, runner) = ServiceDaemon.create_with_port(port)?
+    let handoff: std.sync.Channel<DaemonRunner> = std.sync.Channel.new(1)
+    let send_r = handoff.try_send(move runner)
+    if move send_r is .Err(err) {
+        match move err {
+            .Full { item } => DaemonRunner.close(move item)
+            .Closed { item } => DaemonRunner.close(move item)
+        }
+        ServiceDaemon.release(move daemon)
+        close_handoff(move handoff)
+        fail .Msg("failed to hand off daemon runner")
+    }
+    defer close_handoff(move handoff)
+    scope {
+        let task = fork {
+            run_from_handoff(handoff)
+        }
+        defer {
+            shutdown_and_release_daemon(move daemon)
+            let _ = std.tasks.Task.join_ok(move task)
+        }
+        body(daemon)?
+    }
+}
+
+pub fn ServiceDaemon.share(d: ServiceDaemon) -> ServiceDaemon {
+    ServiceDaemon {
+        sender: std.sync.Sink.share(d.sender),
+        waker: std.sys.Waker.share(d.waker),
+        next_sub_id: Shared.share(d.next_sub_id),
+    }
+}
+
+pub fn ServiceDaemon.release(move d: ServiceDaemon) {
+    let ServiceDaemon { sender, waker, next_sub_id } = move d
+    std.sync.Sink.release(move sender)
+    // Wake the poller so if this was the last handle, the daemon observes `.Closed` immediately.
+    std.sys.Waker.wake(waker)
+    std.sys.Waker.release(move waker)
+    Shared.release_atomic(move next_sub_id)
+}
+
+priv fn daemon_alloc_sub_id(d: ServiceDaemon) -> u64 {
+    Shared.with(d.next_sub_id) { a => a.fetch_add(1, std.sync.Ordering.Relaxed) }
+}
+
+priv fn daemon_send(d: ServiceDaemon, move cmd: Command) fails { Error } {
+    enqueue_and_wake(d.sender, d.waker, move cmd)?
+}
+
+/// Starts browsing for `service_type` (must end with `._tcp.local.` or `._udp.local.`).
+pub fn ServiceDaemon.browse(d: ServiceDaemon, service_type: str) -> std.sync.Channel<ServiceEvent> fails { Error } {
+    d.browse_with(service_type, BrowseOptions.new())?
+}
+
+/// Starts browsing for `service_type` with explicit `BrowseOptions`.
+pub fn ServiceDaemon.browse_with(
+    d: ServiceDaemon,
+    service_type: str,
+    options: BrowseOptions,
+) -> std.sync.Channel<ServiceEvent> fails { Error } {
+    check_domain_suffix(service_type)?
+    let ch: std.sync.Channel<ServiceEvent> = std.sync.Channel.new(EVENT_CHANNEL_CAPACITY)
+    let sink = ch.sink()
+    let sub_id = daemon_alloc_sub_id(d)
+    let cmd = Command.Browse {
+        ty_domain: service_type.clone(),
+        sub_id,
+        cache_only: false,
+        sink: move sink,
+        options,
+    }
+    let res = try { daemon_send(d, move cmd)? }
+    if res is .Err(e) {
+        std.sync.Channel.release(move ch)
+        fail e
+    }
+    ch
+}
+
+/// Performs a cache-only browse without sending network queries.
+pub fn ServiceDaemon.browse_cache(d: ServiceDaemon, service_type: str) -> std.sync.Channel<ServiceEvent> fails { Error } {
+    check_domain_suffix(service_type)?
+    let ch: std.sync.Channel<ServiceEvent> = std.sync.Channel.new(EVENT_CHANNEL_CAPACITY)
+    let sink = ch.sink()
+    let sub_id = daemon_alloc_sub_id(d)
+    let cmd = Command.Browse {
+        ty_domain: service_type.clone(),
+        sub_id,
+        cache_only: true,
+        sink: move sink,
+        options: BrowseOptions.new(),
+    }
+    let res = try { daemon_send(d, move cmd)? }
+    if res is .Err(e) {
+        std.sync.Channel.release(move ch)
+        fail e
+    }
+    ch
+}
+
+/// Stops browsing for `ty_domain`.
+pub fn ServiceDaemon.stop_browse(d: ServiceDaemon, ty_domain: str) fails { Error } {
+    daemon_send(d, .StopBrowse(ty_domain.clone()))?
+}
+
+/// Resolves `hostname` (ending in `.local.`) with optional timeout in milliseconds.
+pub fn ServiceDaemon.resolve_hostname(
+    d: ServiceDaemon,
+    hostname: str,
+    timeout_ms: Option<u64>,
+) -> std.sync.Channel<HostnameResolutionEvent> fails { Error } {
+    check_hostname(hostname)?
+    let ch: std.sync.Channel<HostnameResolutionEvent> = std.sync.Channel.new(EVENT_CHANNEL_CAPACITY)
+    let sink = ch.sink()
+    let sub_id = daemon_alloc_sub_id(d)
+    let cmd = Command.ResolveHostname {
+        hostname: hostname.clone(),
+        sub_id,
+        sink: move sink,
+        timeout_ms,
+    }
+    let res = try { daemon_send(d, move cmd)? }
+    if res is .Err(e) {
+        std.sync.Channel.release(move ch)
+        fail e
+    }
+    ch
+}
+
+/// Stops resolving `hostname`.
+pub fn ServiceDaemon.stop_resolve_hostname(d: ServiceDaemon, hostname: str) fails { Error } {
+    daemon_send(d, .StopResolveHostname(hostname.clone()))?
+}
+
+/// Registers (or re-announces) a local `ServiceInfo`.
+pub fn ServiceDaemon.register(d: ServiceDaemon, move service_info: ServiceInfo) fails { Error } {
+    check_service_name(service_info.fullname)?
+    check_instance_label_length(service_info.fullname)?
+    check_hostname(service_info.server)?
+    daemon_send(d, .Register(move service_info))?
+}
+
+/// Unregisters a local service by fullname, sending goodbye packets.
+pub fn ServiceDaemon.unregister(d: ServiceDaemon, fullname: str) -> std.sync.Channel<UnregisterStatus> fails { Error } {
+    let ch: std.sync.Channel<UnregisterStatus> = std.sync.Channel.new(1)
+    let sink = ch.sink()
+    let res = try {
+        daemon_send(d, .Unregister { fullname_lower: std.text.lower(fullname), resp: move sink })?
+    }
+    if res is .Err(e) {
+        std.sync.Channel.release(move ch)
+        fail e
+    }
+    ch
+}
+
+/// Subscribes to daemon-level operational events (`DaemonEvent`).
+pub fn ServiceDaemon.monitor(d: ServiceDaemon) -> std.sync.Channel<DaemonEvent> fails { Error } {
+    let ch: std.sync.Channel<DaemonEvent> = std.sync.Channel.new(100)
+    let sink = ch.sink()
+    let res = try { daemon_send(d, .Monitor(move sink))? }
+    if res is .Err(e) {
+        std.sync.Channel.release(move ch)
+        fail e
+    }
+    ch
+}
+
+/// Shuts down the daemon and returns a channel that receives `DaemonStatus.Shutdown`.
+pub fn ServiceDaemon.shutdown(d: ServiceDaemon) -> std.sync.Channel<DaemonStatus> fails { Error } {
+    let ch: std.sync.Channel<DaemonStatus> = std.sync.Channel.new(1)
+    let sink = ch.sink()
+    let res = try { daemon_send(d, .Exit(move sink))? }
+    if res is .Err(e) {
+        std.sync.Channel.release(move ch)
+        fail e
+    }
+    ch
+}
+
+/// Requests a snapshot of the daemon's current status (`DaemonStatus`).
+pub fn ServiceDaemon.status(d: ServiceDaemon) -> std.sync.Channel<DaemonStatus> fails { Error } {
+    let ch: std.sync.Channel<DaemonStatus> = std.sync.Channel.new(1)
+    let sink = ch.sink()
+    let res = try { daemon_send(d, .GetStatus(move sink))? }
+    if res is .Err(e) {
+        if e == .DaemonShutdown {
+            let _ = ch.try_send(.Shutdown)
+            return ch
+        }
+        std.sync.Channel.release(move ch)
+        fail e
+    }
+    ch
+}
+
+/// Requests a snapshot of the daemon's internal counters (`Metrics`).
+pub fn ServiceDaemon.get_metrics(d: ServiceDaemon) -> std.sync.Channel<Metrics> fails { Error } {
+    let ch: std.sync.Channel<Metrics> = std.sync.Channel.new(1)
+    let sink = ch.sink()
+    let res = try { daemon_send(d, .GetMetrics(move sink))? }
+    if res is .Err(e) {
+        std.sync.Channel.release(move ch)
+        fail e
+    }
+    ch
+}
+
+/// Sets the maximum allowed service name length (up to 30).
+pub fn ServiceDaemon.set_service_name_len_max(d: ServiceDaemon, len_max: u8) fails { Error } {
+    if len_max > SERVICE_NAME_LEN_MAX_LIMIT {
+        fail .Msg("service name length max $len_max is too large")
+    }
+    daemon_send(d, .SetOption(.ServiceNameLenMax(len_max)))?
+}
+
+/// Sets the max outgoing packet size (512..=8952) for interfaces matching `kinds`.
+pub fn ServiceDaemon.set_max_packet_size(
+    d: ServiceDaemon,
+    move kinds: Vec<IfKind>,
+    size: u64,
+) fails { Error } {
+    if size < MIN_MAX_PACKET_SIZE {
+        fail .Msg("max packet size $size is too small, must be at least $MIN_MAX_PACKET_SIZE")
+    }
+    if size > MAX_PKT_ABSOLUTE_IPV6 {
+        fail .Msg("max packet size $size is too big, must be at most $MAX_PKT_ABSOLUTE_IPV6")
+    }
+    daemon_send(d, .SetOption(.MaxPacketSize { kinds: move kinds, size }))?
+}
+
+/// Sets the automatic IP check interval in seconds (`0` disables IP checks).
+pub fn ServiceDaemon.set_ip_check_interval(d: ServiceDaemon, interval_in_secs: u32) fails { Error } {
+    let interval_ms = interval_in_secs.to_u64() * 1000
+    daemon_send(d, .SetOption(.IpCheckInterval(interval_ms)))?
+}
+
+/// Gets the current automatic IP check interval in seconds.
+pub fn ServiceDaemon.get_ip_check_interval(d: ServiceDaemon) -> u32 fails { Error } {
+    let ch: std.sync.Channel<DaemonOptionVal> = std.sync.Channel.new(1)
+    let sink = ch.sink()
+    let send_res = try { daemon_send(d, .GetOption(move sink))? }
+    if send_res is .Err(e) {
+        std.sync.Channel.release(move ch)
+        fail e
+    }
+    let got = ch.recv_timeout(10 * NS_PER_SEC)
+    std.sync.Channel.release(move ch)
+    match got {
+        .Ok(opt) => (opt.ip_check_interval_ms / 1000).to_u32()
+        .Err(_) => fail .Msg("failed to receive ip check interval")
+    }
+}
+
+/// Enables interfaces matching `kinds`.
+pub fn ServiceDaemon.enable_interface(d: ServiceDaemon, move kinds: Vec<IfKind>) fails { Error } {
+    daemon_send(d, .SetOption(.EnableInterface(move kinds)))?
+}
+
+/// Disables interfaces matching `kinds`.
+pub fn ServiceDaemon.disable_interface(d: ServiceDaemon, move kinds: Vec<IfKind>) fails { Error } {
+    daemon_send(d, .SetOption(.DisableInterface(move kinds)))?
+}
+
+/// Enables or disables caching unsolicited mDNS responses (for `browse_cache`).
+pub fn ServiceDaemon.accept_unsolicited(d: ServiceDaemon, accept: bool) fails { Error } {
+    daemon_send(d, .SetOption(.AcceptUnsolicited(accept)))?
+}
+
+/// Includes or excludes Apple P2P interfaces (`awdl*`, `llw*`).
+pub fn ServiceDaemon.include_apple_p2p(d: ServiceDaemon, include: bool) fails { Error } {
+    daemon_send(d, .SetOption(.IncludeAppleP2P(include)))?
+}
+
+/// Enables or disables IPv4 multicast loopback.
+pub fn ServiceDaemon.set_multicast_loop_v4(d: ServiceDaemon, on: bool) fails { Error } {
+    daemon_send(d, .SetOption(.MulticastLoopV4(on)))?
+}
+
+/// Enables or disables IPv6 multicast loopback.
+pub fn ServiceDaemon.set_multicast_loop_v6(d: ServiceDaemon, on: bool) fails { Error } {
+    daemon_send(d, .SetOption(.MulticastLoopV6(on)))?
+}
+
+/// Proactively reconfirms whether `instance_fullname` is still valid (RFC 6762 §10.4).
+pub fn ServiceDaemon.verify(d: ServiceDaemon, move instance_fullname: str, timeout_ms: u64) fails { Error } {
+    daemon_send(d, .Verify { instance_fullname: move instance_fullname, timeout_ms })?
+}
+
+/// Runs the daemon event loop until `Command.Exit` is received or all client handles drop.
+pub fn DaemonRunner.run(move runner: DaemonRunner) needs {
+    MdnsNet, std.sys.Poll, std.sys.Clock, std.sys.Random
+} {
+    let DaemonRunner { zc, receiver } = move runner
+
+    let exit_sink = zeroconf_run(mut zc, receiver)
+
+    // Drain and release any remaining commands in the channel before closing.
+    std.sync.Channel.close_drain(move receiver) { move cmd => drop_command(move cmd) }
+    drop_zeroconf(move zc)
+
+    if move exit_sink is .Some(resp) {
+        let _ = resp.try_send(.Shutdown)
+        std.sync.Sink.release(move resp)
+    }
+}

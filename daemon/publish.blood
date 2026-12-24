@@ -1,0 +1,407 @@
+namespace mdns_sd
+
+priv fn zc_is_hostname_used_by_others(
+    zc: Zeroconf,
+    dns_registry: DnsRegistry,
+    intf: MyIntf,
+    our_name: str,
+    hostname: str,
+    is_ipv4: bool,
+) -> bool {
+    let used = false
+    zc.my_services.for_each { name, other =>
+        if !std.text.eq_ignore_ascii_case(name, our_name) {
+            let has_addrs = if is_ipv4 {
+                !other.get_addrs_on_my_intf_v4(intf).is_empty()
+            } else {
+                !other.get_addrs_on_my_intf_v6(intf).is_empty()
+            }
+            if has_addrs && std.text.eq_ignore_ascii_case(dns_registry.resolve_name(other.server), hostname) {
+                used = true
+            }
+        }
+    }
+    used || dns_registry.is_hostname_announced_by_others(our_name, hostname, is_ipv4)
+}
+
+priv fn zc_unregister_service(
+    mut zc: Zeroconf,
+    info: ServiceInfo,
+    intf: MyIntf,
+    fd: i32,
+    is_ipv4: bool,
+) -> Vec<Vec<u8>> needs { MdnsNet } {
+    let .Some(dns_registry) = zc.dns_registry_map.get_view(intf.index) else { return [] }
+    let fullname = info.fullname
+    let hostname = dns_registry.resolve_name(info.server)
+    let out = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    let announced = dns_registry.announced(fullname, is_ipv4)
+
+    for rec in move announced {
+        let ty = rec.get_type()
+        if ty == .A || ty == .AAAA {
+            let same_host = std.text.eq_ignore_ascii_case(rec.get_name().to_owned(), hostname)
+            if !same_host || zc_is_hostname_used_by_others(zc, dns_registry, intf, fullname, hostname, is_ipv4) {
+                continue
+            }
+        }
+        let goodbye = move rec
+        goodbye.zero_ttl()
+        out.add_answer_record(move goodbye)
+    }
+
+    if out.answers_count() == 0 {
+        return []
+    }
+
+    let sent_res = try { send_dns_outgoing(out, intf, fd, is_ipv4, zc.port, .None, .None)? }
+    match move sent_res {
+        .Ok(pkts) => move pkts
+        .Err(IntfAddrInvalid { iface }) => {
+            zc_queue_invalid_intfs(mut zc, [move iface])
+            []
+        }
+    }
+}
+
+priv fn zc_register_service(mut zc: Zeroconf, move info: ServiceInfo) needs {
+    MdnsNet, std.sys.Clock, std.sys.Random
+} {
+    let len_res = try { check_service_name_length(info.ty_domain, zc.service_name_len_max)? }
+    if len_res is .Err(e) {
+        zc_notify_monitors(mut zc, .Error(move e))
+        return
+    }
+
+    if info.addr_auto {
+        let all = my_ip_interfaces(true, zc.include_apple_p2p)
+        let selected = zc_selected_intfs(zc, all)
+        for intf in selected {
+            let _ = info.insert_ipaddr(intf)
+        }
+    }
+
+    let outgoing_addrs = zc_send_unsolicited_response(mut zc, mut info)
+    if !outgoing_addrs.is_empty() {
+        let parts: Vec<str> = []
+        for a in outgoing_addrs {
+            parts.push(a.text())
+        }
+        let detail = "[${std.text.join(parts, ", ")}]"
+        zc_notify_monitors(mut zc, .Announce { fullname: info.fullname.clone(), detail: move detail })
+    }
+
+    let key = std.text.lower(info.fullname)
+    zc.my_services.insert(move key, move info)
+}
+
+priv fn zc_send_unsolicited_response(mut zc: Zeroconf, mut info: ServiceInfo) -> Vec<IpAddr> needs {
+    MdnsNet, std.sys.Clock, std.sys.Random
+} {
+    let outgoing_addrs: Vec<IpAddr> = []
+    let outgoing_intfs: Set<u32> = Set.new()
+    let invalid_intfs: Vec<NetInterface> = []
+    let now_ns = std.sys.Clock.now()
+
+    let intf_keys = zc.my_intfs.keys()
+    for if_index in intf_keys {
+        let .Some(intf) = zc.my_intfs.get_cloned(if_index) else { continue }
+        let reg = zc.dns_registry_map.remove(if_index) ?? DnsRegistry.new()
+        let announced = false
+
+        if zc.ipv4_fd is .Some(fd4) {
+            let jitter = random_u64_range(0, 250)
+            let r = try { announce_service_on_intf(mut reg, info, intf, fd4, true, zc.port, now_ns, jitter)? }
+            match move r {
+                .Ok(true) => {
+                    for a in intf.addrs.items_view() {
+                        if a.is_ipv4() { outgoing_addrs.push(a.ip()) }
+                    }
+                    let _ = outgoing_intfs.insert(intf.index)
+                    announced = true
+                }
+                .Ok(false) => ()
+                .Err(IntfAddrInvalid { iface }) => invalid_intfs.push(move iface)
+            }
+        }
+
+        if zc.ipv6_fd is .Some(fd6) {
+            let jitter = random_u64_range(0, 250)
+            let r = try { announce_service_on_intf(mut reg, info, intf, fd6, false, zc.port, now_ns, jitter)? }
+            match move r {
+                .Ok(true) => {
+                    for a in intf.addrs.items_view() {
+                        if a.is_ipv6() { outgoing_addrs.push(a.ip()) }
+                    }
+                    let _ = outgoing_intfs.insert(intf.index)
+                    announced = true
+                }
+                .Ok(false) => ()
+                .Err(IntfAddrInvalid { iface }) => invalid_intfs.push(move iface)
+            }
+        }
+
+        zc_drain_reg_timers(mut zc, mut reg)
+        if announced {
+            info.set_status(if_index, .Announced)
+        } else {
+            info.set_status(if_index, .Probing)
+        }
+        zc.dns_registry_map.insert(if_index, move reg)
+    }
+
+    if !invalid_intfs.is_empty() {
+        zc_queue_invalid_intfs(mut zc, move invalid_intfs)
+    }
+
+    let delay_ms = ANNOUNCE_SECOND_DELAY_MILLIS + random_u64_range(0, ANNOUNCE_SECOND_JITTER_MILLIS)
+    let next_ns = sat_add_u64(now_ns, delay_ms * NS_PER_MS)
+    for if_index in outgoing_intfs.items_view() {
+        zc_add_retransmission(mut zc, next_ns, .RegisterResend {
+            fullname: info.fullname.clone(),
+            if_index,
+        })
+    }
+
+    outgoing_addrs
+}
+
+priv fn zc_probing_handler(mut zc: Zeroconf) needs {
+    MdnsNet, std.sys.Clock, std.sys.Random
+} {
+    let now_ns = std.sys.Clock.now()
+    let invalid_intfs: Vec<NetInterface> = []
+    let intf_keys = zc.my_intfs.keys()
+
+    for if_index in intf_keys {
+        let .Some(intf) = zc.my_intfs.get_cloned(if_index) else { continue }
+        let .Some(reg) = zc.dns_registry_map.remove(if_index) else { continue }
+
+        let (out, expired_probes) = check_probing(mut reg, mut zc.timers, now_ns)
+        if !out.questions.is_empty() {
+            if zc.ipv4_fd is .Some(fd4) {
+                let r = try { send_dns_outgoing(out, intf, fd4, true, zc.port, .None, .None)? }
+                if r is .Err(IntfAddrInvalid { iface }) { invalid_intfs.push(move iface) }
+            }
+            if zc.ipv6_fd is .Some(fd6) {
+                let r = try { send_dns_outgoing(out, intf, fd6, false, zc.port, .None, .None)? }
+                if r is .Err(IntfAddrInvalid { iface }) { invalid_intfs.push(move iface) }
+            }
+        }
+
+        let (waiting_services, name_changes) = handle_expired_probes(move expired_probes, intf.name, mut reg)
+        for nc in move name_changes {
+            zc_notify_monitors(mut zc, .NameChange(move nc))
+        }
+
+        for svc_name in waiting_services.items_view() {
+            let key = std.text.lower(svc_name)
+            let .Some(info) = zc.my_services.remove(key) else { continue }
+
+            let announced_v4 = false
+            if zc.ipv4_fd is .Some(fd4) {
+                let jitter = random_u64_range(0, 250)
+                let r = try { announce_service_on_intf(mut reg, info, intf, fd4, true, zc.port, now_ns, jitter)? }
+                match move r {
+                    .Ok(b) => { announced_v4 = b }
+                    .Err(IntfAddrInvalid { iface }) => invalid_intfs.push(move iface)
+                }
+            }
+
+            let announced_v6 = false
+            if zc.ipv6_fd is .Some(fd6) {
+                let jitter = random_u64_range(0, 250)
+                let r = try { announce_service_on_intf(mut reg, info, intf, fd6, false, zc.port, now_ns, jitter)? }
+                match move r {
+                    .Ok(b) => { announced_v6 = b }
+                    .Err(IntfAddrInvalid { iface }) => invalid_intfs.push(move iface)
+                }
+            }
+
+            zc_drain_reg_timers(mut zc, mut reg)
+            if announced_v4 || announced_v6 {
+                let delay_ms = ANNOUNCE_SECOND_DELAY_MILLIS + random_u64_range(0, ANNOUNCE_SECOND_JITTER_MILLIS)
+                let next_ns = sat_add_u64(now_ns, delay_ms * NS_PER_MS)
+                zc_add_retransmission(mut zc, next_ns, .RegisterResend {
+                    fullname: info.fullname.clone(),
+                    if_index,
+                })
+                let resolved_fullname = reg.resolve_name(svc_name)
+                let resolved_host = reg.resolve_name(info.server)
+                zc_notify_monitors(mut zc, .Announce {
+                    fullname: move resolved_fullname,
+                    detail: "$resolved_host:${intf.name}",
+                })
+                info.set_status(if_index, .Announced)
+            }
+            zc.my_services.insert(move key, move info)
+        }
+
+        zc_drain_reg_timers(mut zc, mut reg)
+        zc.dns_registry_map.insert(if_index, move reg)
+    }
+
+    if !invalid_intfs.is_empty() {
+        zc_queue_invalid_intfs(mut zc, move invalid_intfs)
+    }
+}
+
+priv fn zc_exec_unregister(
+    mut zc: Zeroconf,
+    move fullname_lower: str,
+    move resp: std.sync.Sink<UnregisterStatus>,
+) needs { MdnsNet, std.sys.Clock } {
+    let status: UnregisterStatus = if zc.my_services.remove(fullname_lower) is .Some(info) {
+        let now_ns = std.sys.Clock.now()
+        let next_ns = sat_add_u64(now_ns, 120 * NS_PER_MS)
+        let pending_resends: Vec<(Vec<u8>, u32, bool)> = []
+        let intf_keys = zc.my_intfs.keys()
+
+        for if_index in intf_keys {
+            let .Some(intf) = zc.my_intfs.get_cloned(if_index) else { continue }
+            if zc.ipv4_fd is .Some(fd4) {
+                let pkts = zc_unregister_service(mut zc, info, intf, fd4, true)
+                for pkt in move pkts {
+                    if !pkt.is_empty() {
+                        pending_resends.push((move pkt, if_index, true))
+                    }
+                }
+            }
+            if zc.ipv6_fd is .Some(fd6) {
+                let pkts = zc_unregister_service(mut zc, info, intf, fd6, false)
+                for pkt in move pkts {
+                    if !pkt.is_empty() {
+                        pending_resends.push((move pkt, if_index, false))
+                    }
+                }
+            }
+        }
+
+        for item in move pending_resends {
+            zc_add_retransmission(mut zc, next_ns, .UnregisterResend {
+                packet: move item.0,
+                if_index: item.1,
+                is_ipv4: item.2,
+            })
+        }
+
+        zc.dns_registry_map.for_each_mut { _, mut reg =>
+            reg.forget_announced_service(fullname_lower)
+            reg.forget_service_records(fullname_lower)
+        }
+        zc_increase_counter(mut zc, .Unregister, 1)
+        .OK
+    } else {
+        .NotFound
+    }
+    let _ = resp.try_send(status)
+    std.sync.Sink.release(move resp)
+}
+
+priv fn zc_exec_unregister_resend(mut zc: Zeroconf, packet: [u8], if_index: u32, is_ipv4: bool) needs {
+    MdnsNet
+} {
+    let .Some(intf) = zc.my_intfs.get_view(if_index) else { return }
+    let fd_opt = if is_ipv4 { zc.ipv4_fd } else { zc.ipv6_fd }
+    let .Some(fd) = fd_opt else { return }
+    let if_addr_opt = if is_ipv4 { intf.next_ifaddr_v4() } else { intf.next_ifaddr_v6() }
+    let .Some(if_addr) = if_addr_opt else { return }
+    match if_addr.ip() {
+        .V4(ipv4) => {
+            let set_res = try { MdnsNet.set_multicast_if_v4(fd, ipv4)? }
+            if set_res is .Err(_) { return }
+        }
+        .V6(_) => {
+            let set_res = try { MdnsNet.set_multicast_if_v6(fd, intf.index)? }
+            if set_res is .Err(_) { return }
+        }
+    }
+    multicast_on_intf(packet, intf.index, if_addr, fd, zc.port)
+    zc_increase_counter(mut zc, .UnregisterResend, 1)
+}
+
+priv fn zc_exec_register_resend(mut zc: Zeroconf, move fullname: str, if_index: u32) needs {
+    MdnsNet, std.sys.Clock, std.sys.Random
+} fails { IntfAddrInvalid } {
+    let key = std.text.lower(fullname)
+    let .Some(info) = zc.my_services.remove(key) else { return }
+    let .Some(intf) = zc.my_intfs.get_cloned(if_index) else {
+        zc.my_services.insert(move key, move info)
+        return
+    }
+    let .Some(reg) = zc.dns_registry_map.remove(if_index) else {
+        zc.my_services.insert(move key, move info)
+        return
+    }
+
+    let now_ns = std.sys.Clock.now()
+    let announced_v4 = false
+    if zc.ipv4_fd is .Some(fd4) {
+        let jitter = random_u64_range(0, 250)
+        let r = try { announce_service_on_intf(mut reg, info, intf, fd4, true, zc.port, now_ns, jitter)? }
+        zc_drain_reg_timers(mut zc, mut reg)
+        match move r {
+            .Ok(b) => { announced_v4 = b }
+            .Err(e) => {
+                zc.dns_registry_map.insert(if_index, move reg)
+                zc.my_services.insert(move key, move info)
+                fail e
+            }
+        }
+    }
+
+    let announced_v6 = false
+    if zc.ipv6_fd is .Some(fd6) {
+        let jitter = random_u64_range(0, 250)
+        let r = try { announce_service_on_intf(mut reg, info, intf, fd6, false, zc.port, now_ns, jitter)? }
+        zc_drain_reg_timers(mut zc, mut reg)
+        match move r {
+            .Ok(b) => { announced_v6 = b }
+            .Err(e) => {
+                zc.dns_registry_map.insert(if_index, move reg)
+                zc.my_services.insert(move key, move info)
+                fail e
+            }
+        }
+    }
+
+    if announced_v4 || announced_v6 {
+        let hostname = reg.resolve_name(info.server)
+        let svc_name = reg.resolve_name(fullname)
+        zc_notify_monitors(mut zc, .Announce {
+            fullname: move svc_name,
+            detail: "$hostname:${intf.name}",
+        })
+        info.set_status(if_index, .Announced)
+    }
+
+    zc.dns_registry_map.insert(if_index, move reg)
+    zc.my_services.insert(move key, move info)
+    zc_increase_counter(mut zc, .RegisterResend, 1)
+}
+
+priv fn zc_exec_verify(
+    mut zc: Zeroconf,
+    move instance: str,
+    timeout_ms: u64,
+    repeating: bool,
+) needs { MdnsNet, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let expire_at: Option<u64> = if repeating {
+        .None
+    } else {
+        .Some(sat_add_u64(now_ns, sat_ms_to_ns(timeout_ms)))
+    }
+
+    let queries = zc.cache.service_verify_queries(instance, expire_at)
+    if !queries.is_empty() {
+        zc_send_query_vec(mut zc, queries)
+        if expire_at is .Some(exp) {
+            zc_add_timer(mut zc, exp)
+            zc_add_retransmission(mut zc, sat_add_u64(now_ns, NS_PER_SEC), .Verify {
+                instance: move instance,
+                timeout_ms,
+            })
+        }
+    }
+}

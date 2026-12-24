@@ -55,53 +55,88 @@ int32_t mdns_net_get_ifaddrs(uint8_t *buf, size_t cap) {
         if (family != AF_INET && family != AF_INET6) {
             continue;
         }
-        if ((size_t)count >= max_recs) {
-            break;
-        }
-
-        uint8_t *rec = buf + ((size_t)count * MDNS_IF_REC_SIZE);
-        memset(rec, 0, MDNS_IF_REC_SIZE);
-
         uint32_t if_index = if_nametoindex(ifa->ifa_name);
-        uint32_t flags = 0;
-        if (family == AF_INET6) {
-            flags |= MDNS_FLAG_IPV6;
+        if (if_index == 0) {
+            continue;
         }
-        if ((ifa->ifa_flags & IFF_LOOPBACK) != 0) {
-            flags |= MDNS_FLAG_LOOPBACK;
-        }
-        if ((ifa->ifa_flags & IFF_UP) != 0 && (ifa->ifa_flags & IFF_RUNNING) != 0) {
-            flags |= MDNS_FLAG_UP;
-        }
-        if ((ifa->ifa_flags & IFF_POINTOPOINT) != 0) {
-            flags |= MDNS_FLAG_P2P;
-        }
+        if ((size_t)count < max_recs) {
+            uint8_t *rec = buf + ((size_t)count * MDNS_IF_REC_SIZE);
+            memset(rec, 0, MDNS_IF_REC_SIZE);
 
-        write_u32_le(rec + 0, if_index);
-        write_u32_le(rec + 4, flags);
-
-        if (family == AF_INET) {
-            const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
-            memcpy(rec + 8, &sin->sin_addr, 4);
-            if (ifa->ifa_netmask != NULL) {
-                const struct sockaddr_in *nm = (const struct sockaddr_in *)ifa->ifa_netmask;
-                memcpy(rec + 24, &nm->sin_addr, 4);
+            uint32_t flags = 0;
+            if (family == AF_INET6) {
+                flags |= MDNS_FLAG_IPV6;
             }
-        } else {
-            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ifa->ifa_addr;
-            memcpy(rec + 8, &sin6->sin6_addr, 16);
-            if (ifa->ifa_netmask != NULL) {
-                const struct sockaddr_in6 *nm6 = (const struct sockaddr_in6 *)ifa->ifa_netmask;
-                memcpy(rec + 24, &nm6->sin6_addr, 16);
+            if ((ifa->ifa_flags & IFF_LOOPBACK) != 0) {
+                flags |= MDNS_FLAG_LOOPBACK;
             }
-        }
+            if ((ifa->ifa_flags & IFF_UP) != 0 && (ifa->ifa_flags & IFF_RUNNING) != 0) {
+                flags |= MDNS_FLAG_UP;
+            }
+            if ((ifa->ifa_flags & IFF_POINTOPOINT) != 0) {
+                flags |= MDNS_FLAG_P2P;
+            }
 
-        size_t nlen = strlen(ifa->ifa_name);
-        if (nlen > 63) {
-            nlen = 63;
+            write_u32_le(rec + 0, if_index);
+            write_u32_le(rec + 4, flags);
+
+            if (family == AF_INET) {
+                const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
+                memcpy(rec + 8, &sin->sin_addr, 4);
+                if (ifa->ifa_netmask != NULL) {
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+                    size_t slen = ifa->ifa_netmask->sa_len;
+                    size_t off = offsetof(struct sockaddr_in, sin_addr);
+                    if (slen > off) {
+                        size_t avail = slen - off;
+                        if (avail > 4) avail = 4;
+                        memcpy(rec + 24, ((const uint8_t *)ifa->ifa_netmask) + off, avail);
+                    }
+#else
+                    if (ifa->ifa_netmask->sa_family == AF_INET) {
+                        const struct sockaddr_in *nm = (const struct sockaddr_in *)ifa->ifa_netmask;
+                        memcpy(rec + 24, &nm->sin_addr, 4);
+                    }
+#endif
+                }
+            } else {
+                const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ifa->ifa_addr;
+                uint8_t ip6[16];
+                memcpy(ip6, &sin6->sin6_addr, 16);
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+                /* Clear KAME embedded scope ID in link-local unicast/multicast addresses. */
+                if ((ip6[0] == 0xfe && (ip6[1] & 0xc0) == 0x80) ||
+                    (ip6[0] == 0xff && (ip6[1] & 0x0f) == 0x02)) {
+                    ip6[2] = 0;
+                    ip6[3] = 0;
+                }
+#endif
+                memcpy(rec + 8, ip6, 16);
+                if (ifa->ifa_netmask != NULL) {
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+                    size_t slen = ifa->ifa_netmask->sa_len;
+                    size_t off = offsetof(struct sockaddr_in6, sin6_addr);
+                    if (slen > off) {
+                        size_t avail = slen - off;
+                        if (avail > 16) avail = 16;
+                        memcpy(rec + 24, ((const uint8_t *)ifa->ifa_netmask) + off, avail);
+                    }
+#else
+                    if (ifa->ifa_netmask->sa_family == AF_INET6) {
+                        const struct sockaddr_in6 *nm6 = (const struct sockaddr_in6 *)ifa->ifa_netmask;
+                        memcpy(rec + 24, &nm6->sin6_addr, 16);
+                    }
+#endif
+                }
+            }
+
+            size_t nlen = strlen(ifa->ifa_name);
+            if (nlen > 63) {
+                nlen = 63;
+            }
+            rec[40] = (uint8_t)nlen;
+            memcpy(rec + 41, ifa->ifa_name, nlen);
         }
-        rec[40] = (uint8_t)nlen;
-        memcpy(rec + 41, ifa->ifa_name, nlen);
         count++;
     }
 
@@ -138,12 +173,17 @@ int32_t mdns_net_open_multicast_socket(int32_t is_ipv6, uint16_t port) {
         return -1;
     }
 
-#ifdef SO_REUSEPORT
+#if defined(SO_REUSEPORT) && !defined(__linux__)
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
 #endif
 
     if (is_ipv6) {
-        (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+        if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) < 0) {
+            saved_errno = errno;
+            close(fd);
+            errno = saved_errno;
+            return -1;
+        }
 #ifdef IPV6_RECVPKTINFO
         if (setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one)) < 0) {
             saved_errno = errno;
@@ -294,8 +334,11 @@ int64_t mdns_net_recv_pktinfo(
     iov.iov_base = payload;
     iov.iov_len = payload_len;
 
-    uint8_t ctrl[128];
-    memset(ctrl, 0, sizeof(ctrl));
+    union {
+        struct cmsghdr align;
+        uint8_t buf[256];
+    } ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
 
     struct msghdr msg;
     memset(&msg, 0, sizeof(msg));
@@ -303,8 +346,8 @@ int64_t mdns_net_recv_pktinfo(
     msg.msg_namelen = sizeof(src);
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = ctrl;
-    msg.msg_controllen = sizeof(ctrl);
+    msg.msg_control = ctrl.buf;
+    msg.msg_controllen = sizeof(ctrl.buf);
 
     ssize_t n = recvmsg(fd, &msg, 0);
     if (n < 0) {
@@ -326,18 +369,22 @@ int64_t mdns_net_recv_pktinfo(
     for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
         if (!is_ipv6 && cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_PKTINFO) {
             struct in_pktinfo pi;
-            memcpy(&pi, CMSG_DATA(cmsg), sizeof(pi));
-            memcpy(meta + 18, &pi.ipi_addr, 4);
-            if_index = (uint32_t)pi.ipi_ifindex;
-            break;
+            if (cmsg->cmsg_len >= CMSG_LEN(sizeof(pi))) {
+                memcpy(&pi, CMSG_DATA(cmsg), sizeof(pi));
+                memcpy(meta + 18, &pi.ipi_addr, 4);
+                if_index = (uint32_t)pi.ipi_ifindex;
+                break;
+            }
         }
 #ifdef IPV6_PKTINFO
         if (is_ipv6 && cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_PKTINFO) {
             struct in6_pktinfo pi6;
-            memcpy(&pi6, CMSG_DATA(cmsg), sizeof(pi6));
-            memcpy(meta + 18, &pi6.ipi6_addr, 16);
-            if_index = (uint32_t)pi6.ipi6_ifindex;
-            break;
+            if (cmsg->cmsg_len >= CMSG_LEN(sizeof(pi6))) {
+                memcpy(&pi6, CMSG_DATA(cmsg), sizeof(pi6));
+                memcpy(meta + 18, &pi6.ipi6_addr, 16);
+                if_index = (uint32_t)pi6.ipi6_ifindex;
+                break;
+            }
         }
 #endif
     }

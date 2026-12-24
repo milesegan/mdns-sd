@@ -1,0 +1,257 @@
+namespace mdns_sd
+
+/// Represents a single property in a DNS TXT record (RFC 6763 §6).
+@derive(Eq)
+pub struct TxtProperty {
+    /// Original-case key name.
+    pub key: str
+    /// Optional raw byte value (`None` represents a boolean flag key).
+    pub val: Option<Vec<u8>>
+}
+
+pub fn TxtProperty.new(move key: str, move val: Option<Vec<u8>>) -> TxtProperty {
+    TxtProperty { key: move key, val: move val }
+}
+
+pub fn TxtProperty.from_str_pair(move key: str, val: str) -> TxtProperty {
+    let bytes = std.bytes.of_str(val)
+    TxtProperty { key: move key, val: .Some(move bytes) }
+}
+
+pub fn TxtProperty.flag(move key: str) -> TxtProperty {
+    TxtProperty { key: move key, val: .None }
+}
+
+pub fn TxtProperty.key(p: TxtProperty) -> view str {
+    p.key
+}
+
+pub fn TxtProperty.val(p: TxtProperty) -> Option<[u8]> {
+    if p.val is .Some(v) { .Some(v.view_of()) } else { .None }
+}
+
+/// Returns the property value as a UTF-8 string (or `""` if absent or non-UTF-8).
+pub fn TxtProperty.val_str(p: TxtProperty) -> str {
+    if p.val is .Some(v) {
+        std.text.from_utf8_slice(v) ?? ""
+    } else {
+        ""
+    }
+}
+
+impl std.Show for TxtProperty {
+    fn show(x: TxtProperty, mut out: str) {
+        out.push(x.key)
+        if x.val is .Some(_) {
+            out.push("=")
+            out.push(x.val_str())
+        }
+    }
+}
+
+/// Ordered collection of case-insensitive unique TXT properties (RFC 6763 §6.4).
+@derive(Eq, Default)
+pub struct TxtProperties {
+    pub properties: Vec<TxtProperty> = []
+}
+
+pub fn TxtProperties.new() -> TxtProperties {
+    TxtProperties { properties: [] }
+}
+
+/// Constructs `TxtProperties` from a list of `(key, value)` string pairs,
+/// preserving insertion order and keeping only the first occurrence of each
+/// case-insensitive key per RFC 6763 §6.4.
+pub fn TxtProperties.from_pairs(pairs: [(str, str)]) -> TxtProperties {
+    let props: Vec<TxtProperty> = []
+    let seen: Set<str> = Set.new()
+    for pair in pairs {
+        let key_lower = std.text.lower(pair.0)
+        if seen.insert(move key_lower) {
+            props.push(TxtProperty.from_str_pair(pair.0.clone(), pair.1))
+        }
+    }
+    TxtProperties { properties: move props }
+}
+
+/// Constructs `TxtProperties` from a `Map<str, str>`.
+pub fn TxtProperties.from_map(m: Map<str, str>) -> TxtProperties {
+    let props: Vec<TxtProperty> = []
+    let seen: Set<str> = Set.new()
+    m.for_each { k, v =>
+        let key_lower = std.text.lower(k)
+        if seen.insert(move key_lower) {
+            props.push(TxtProperty.from_str_pair(k.clone(), v))
+        }
+    }
+    TxtProperties { properties: move props }
+}
+
+/// Constructs `TxtProperties` from a `Vec<TxtProperty>`, keeping first occurrence per key.
+pub fn TxtProperties.from_vec(move items: Vec<TxtProperty>) -> TxtProperties {
+    let props: Vec<TxtProperty> = []
+    let seen: Set<str> = Set.new()
+    for p in move items {
+        let key_lower = std.text.lower(p.key)
+        if seen.insert(move key_lower) {
+            props.push(move p)
+        }
+    }
+    TxtProperties { properties: move props }
+}
+
+/// Decodes raw DNS TXT RDATA bytes into `TxtProperties`.
+pub fn TxtProperties.from_bytes(txt: [u8]) -> TxtProperties {
+    TxtProperties { properties: decode_txt_unique(txt) }
+}
+
+pub fn TxtProperties.len(p: TxtProperties) -> u64 {
+    p.properties.len()
+}
+
+pub fn TxtProperties.is_empty(p: TxtProperties) -> bool {
+    p.properties.is_empty()
+}
+
+pub fn TxtProperties.items_view(p: TxtProperties) -> [TxtProperty] {
+    p.properties.view_of()
+}
+
+/// Case-insensitive lookup returning a borrowed view of the property.
+pub fn TxtProperties.get_view(p: TxtProperties, key: str) -> Option<view TxtProperty> {
+    let target = std.text.lower(key)
+    for i in 0..p.properties.len() {
+        if std.text.lower(p.properties[i].key) == target {
+            return p.properties.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Case-insensitive lookup returning an owned copy of the property.
+pub fn TxtProperties.get(p: TxtProperties, key: str) -> Option<TxtProperty> {
+    let target = std.text.lower(key)
+    for prop in p.properties {
+        if std.text.lower(prop.key) == target {
+            return .Some(prop.clone())
+        }
+    }
+    .None
+}
+
+/// Returns `Some(val_opt)` if key exists, or `None` if key is absent.
+pub fn TxtProperties.get_property_val(p: TxtProperties, key: str) -> Option<Option<Vec<u8>>> {
+    let .Some(prop) = p.get(key) else { return .None }
+    .Some(move prop.val)
+}
+
+/// Returns `Some(val_str)` if key exists (`""` if boolean flag or invalid UTF-8), else `None`.
+pub fn TxtProperties.get_property_val_str(p: TxtProperties, key: str) -> Option<str> {
+    let .Some(prop) = p.get(key) else { return .None }
+    .Some(prop.val_str())
+}
+
+/// Converts properties into a `Map<str, str>`, skipping values with invalid UTF-8.
+pub fn TxtProperties.into_property_map_str(move p: TxtProperties) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for prop in move p.properties {
+        match move prop.val {
+            .None => out.insert(move prop.key, "")
+            .Some(v) => {
+                let decoded = try { std.text.from_utf8(v)? }
+                if decoded is .Ok(s) {
+                    out.insert(move prop.key, move s)
+                }
+            }
+        }
+    }
+    out
+}
+
+impl std.Show for TxtProperties {
+    fn show(x: TxtProperties, mut out: str) {
+        out.push("(")
+        for i in 0..x.properties.len() {
+            if i > 0 { out.push(", ") }
+            std.Show.show(x.properties[i], mut out)
+        }
+        out.push(")")
+    }
+}
+
+/// Encodes TXT properties into RFC 6763 length-prefixed wire format.
+pub fn encode_txt(properties: [TxtProperty]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for prop in properties {
+        let entry: Vec<u8> = []
+        entry.push_str(prop.key)
+        if prop.val is .Some(v) {
+            entry.push_byte('=')
+            entry.push_bytes(v)
+        }
+        if entry.len() > 255 {
+            entry.truncate(255)
+        }
+        bytes.push_byte(entry.len().to_u8())
+        bytes.push_bytes(entry)
+    }
+    if bytes.is_empty() {
+        bytes.push_byte(0)
+    }
+    bytes
+}
+
+/// Decodes RFC 6763 wire TXT RDATA into all valid key/value properties.
+pub fn decode_txt(txt: [u8]) -> Vec<TxtProperty> {
+    let properties: Vec<TxtProperty> = []
+    let offset: u64 = 0
+    while offset < txt.len() {
+        let length: u64 = txt[offset].to_u64()
+        offset += 1
+        if length == 0 {
+            continue
+        }
+        let offset_end = offset + length
+        if offset_end > txt.len() {
+            break
+        }
+        let kv = txt[offset..offset_end]
+        let eq_pos: Option<u64> = .None
+        for i in 0..kv.len() {
+            if kv[i] == '=' {
+                eq_pos = .Some(i)
+                break
+            }
+        }
+        let k_slice = if eq_pos is .Some(idx) { kv[0..idx] } else { kv }
+        if !k_slice.is_empty() {
+            let k_res = try { std.text.from_utf8_slice(k_slice)? }
+            if k_res is .Ok(k_str) {
+                let v_opt: Option<Vec<u8>> = if eq_pos is .Some(idx) {
+                    let v: Vec<u8> = []
+                    v.push_bytes(kv[idx + 1..kv.len()])
+                    .Some(move v)
+                } else {
+                    .None
+                }
+                properties.push(TxtProperty { key: move k_str, val: move v_opt })
+            }
+        }
+        offset = offset_end
+    }
+    properties
+}
+
+/// Decodes TXT RDATA and deduplicates case-insensitive keys, keeping the first occurrence.
+pub fn decode_txt_unique(txt: [u8]) -> Vec<TxtProperty> {
+    let raw = decode_txt(txt)
+    let out: Vec<TxtProperty> = []
+    let seen: Set<str> = Set.new()
+    for prop in move raw {
+        let key_lower = std.text.lower(prop.key)
+        if seen.insert(move key_lower) {
+            out.push(move prop)
+        }
+    }
+    out
+}

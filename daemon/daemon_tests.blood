@@ -272,3 +272,105 @@ test "daemon meta-query and addr_auto discovery over loopback" {
         assert ok
     }
 }
+
+test "daemon runner exits cleanly when all handles are released without shutdown" {
+    provide { MdnsHost, std.tasks.PoolTasks } {
+        let (daemon, runner) = ServiceDaemon.create_with_port(5459)?
+        let handoff: std.sync.Channel<DaemonRunner> = std.sync.Channel.new(1)
+        let send_r = handoff.try_send(move runner)
+        if move send_r is .Err(err) {
+            match move err {
+                .Full { item } => DaemonRunner.close(move item)
+                .Closed { item } => DaemonRunner.close(move item)
+            }
+            ServiceDaemon.release(move daemon)
+            std.sync.Channel.close_drain(move handoff) { move rn => DaemonRunner.close(move rn) }
+            assert false
+            return
+        }
+        let exited = scope {
+            let task = fork {
+                let r = try { handoff.recv()? }
+                match move r {
+                    .Ok(rn) => DaemonRunner.run(move rn)
+                    .Err(_) => ()
+                }
+            }
+            // Drop the only ServiceDaemon handle without calling shutdown()
+            ServiceDaemon.release(move daemon)
+            let _ = std.tasks.Task.join_ok(move task)
+            true
+        }
+        std.sync.Channel.close_drain(move handoff) { move rn => DaemonRunner.close(move rn) }
+        assert exited
+    }
+}
+
+test "browse_cache preserves active browse subscription and stops cleanly" {
+    provide { MdnsHost, std.tasks.PoolTasks } {
+        let ok = ServiceDaemon.with_port(5460) { daemon =>
+            daemon.disable_interface([.All])?
+            daemon.enable_interface([.LoopbackV4])?
+
+            let ty = "_blood-cache._udp.local."
+            let live_ch = daemon.browse(ty)?
+            defer std.sync.Channel.release(move live_ch)
+
+            // Wait for live browse to start
+            let _ = live_ch.recv_timeout(2 * NS_PER_SEC)
+
+            // Run browse_cache on the same type while live browse is active
+            let snap_ch = daemon.browse_cache(ty)?
+            defer std.sync.Channel.release(move snap_ch)
+            let snap_stopped = false
+            for _ in 0..5 {
+                match snap_ch.recv_timeout(2 * NS_PER_SEC) {
+                    .Ok(.SearchStopped(_)) => {
+                        snap_stopped = true
+                        break
+                    }
+                    .Ok(_) => ()
+                    .Err(_) => break
+                }
+            }
+            expect(snap_stopped, "browse_cache did not emit SearchStopped")?
+
+            // Register a service; live_ch MUST still receive it, while snap_ch MUST be closed/silent
+            let info = ServiceInfo.new(ty, "after-snap", "snap-host.local.", "127.0.0.1", 5500, TxtProperties.new())?
+            info.set_requires_probe(false)
+            let fullname = info.fullname.clone()
+            daemon.register(move info)?
+
+            let live_resolved = false
+            for _ in 0..30 {
+                match live_ch.recv_timeout(2 * NS_PER_SEC) {
+                    .Ok(.ServiceResolved(r)) => {
+                        if r.fullname == fullname {
+                            live_resolved = true
+                            break
+                        }
+                    }
+                    .Ok(_) => ()
+                    .Err(_) => break
+                }
+            }
+            expect(live_resolved, "active browse was killed by browse_cache")?
+
+            // snap_ch must not receive live events after SearchStopped
+            let snap_after = snap_ch.recv_timeout(100 * NS_PER_MS)
+            expect(snap_after is .Err(_), "browse_cache leaked events after SearchStopped")?
+
+            // Large timeouts (u64::MAX) must saturate cleanly rather than trapping on overflow
+            let max_hr = daemon.resolve_hostname("overflow-check.local.", .Some(std.u64.MAX))?
+            defer std.sync.Channel.release(move max_hr)
+            daemon.verify(fullname, std.u64.MAX)?
+            daemon.stop_resolve_hostname("overflow-check.local.")?
+            let st_ch = daemon.status()?
+            let st = st_ch.recv_timeout(2 * NS_PER_SEC)
+            std.sync.Channel.release(move st_ch)
+            expect(st is .Ok(.Running(_)), "daemon should stay healthy after u64::MAX timeouts")?
+            true
+        }?
+        assert ok
+    }
+}

@@ -156,11 +156,20 @@ pub fn truncate_label_to_wire_len(label: str, max_wire_len: u64) -> str {
 /// Parses a DNS name (possibly with RFC 6763 `\.` and `\\` escapes) into
 /// unescaped non-empty labels.
 pub fn parse_escaped_name(name: str) -> Vec<str> {
-    let stripped: view str = if name.ends_with(".") {
-        name[0..name.len() - 1]
-    } else {
-        name[0..name.len()]
+    let end = name.len()
+    if end > 0 && name.byte(end - 1) == '.' {
+        // Only strip a trailing root dot when it is not escaped by an odd run of backslashes.
+        let bs: u64 = 0
+        let k = end - 1
+        while k > 0 && name.byte(k - 1) == '\\' {
+            bs += 1
+            k -= 1
+        }
+        if (bs & 1) == 0 {
+            end -= 1
+        }
     }
+    let stripped: view str = name[0..end]
     let raw = split_escaped_labels(stripped.to_owned())
     let out: Vec<str> = []
     for l in raw {
@@ -269,6 +278,10 @@ pub fn DnsOutPacket.write_name(mut p: DnsOutPacket, name: str) fails { WriteErro
         name_bytes.push_byte(label.len().to_u8())
         name_bytes.push_str(label)
     }
+    // RFC 1035 §2.3.4: total wire name length including terminating root 0x00 <= 255 bytes.
+    if name_bytes.len() + 1 > MAX_NAME_BYTES {
+        fail .NameTooLong
+    }
 
     let suffix_offset: u64 = 0
     for label in labels {
@@ -331,14 +344,24 @@ priv fn packet_write_rdata(mut p: DnsOutPacket, record: DnsRecord) fails { Write
             p.write_bytes(text)
         }
         .HostInfo { cpu, os } => {
+            if cpu.len() > 255 || os.len() > 255 {
+                fail .NameTooLong
+            }
+            p.write_byte(cpu.len().to_u8())
             p.write_bytes(std.bytes.of_str(cpu))
+            p.write_byte(os.len().to_u8())
             p.write_bytes(std.bytes.of_str(os))
         }
         .NSec { next_domain, type_bitmap } => {
             p.write_name(next_domain)?
-            p.write_byte(0)
-            p.write_byte(type_bitmap.len().to_u8())
-            p.write_bytes(type_bitmap)
+            if type_bitmap.len() > 32 {
+                fail .NameTooLong
+            }
+            if !type_bitmap.is_empty() {
+                p.write_byte(0)
+                p.write_byte(type_bitmap.len().to_u8())
+                p.write_bytes(type_bitmap)
+            }
         }
     }
 }
@@ -528,6 +551,11 @@ pub fn DnsOutgoing.add_question(mut out: DnsOutgoing, move name: str, qtype: RRT
     out.questions.push(DnsQuestion.new(move name, qtype, CLASS_IN))
 }
 
+/// Adds a question with the RFC 6762 §5.4 / §8.1 QU (unicast-response) bit set.
+pub fn DnsOutgoing.add_question_qu(mut out: DnsOutgoing, move name: str, qtype: RRType) {
+    out.questions.push(DnsQuestion.new(move name, qtype, CLASS_IN | CLASS_UNICAST_RESPONSE))
+}
+
 pub fn DnsOutgoing.add_question_from(mut out: DnsOutgoing, q: DnsQuestion) {
     out.questions.push(q.clone())
 }
@@ -544,11 +572,16 @@ pub fn DnsOutgoing.add_authority(mut out: DnsOutgoing, move record: DnsRecord) {
     out.authorities.push(move record)
 }
 
-/// Adds `answer` unless suppressed by known answers in `msg`.
+/// Adds `answer` unless suppressed by known answers in `msg` or already present.
 pub fn DnsOutgoing.add_answer(mut out: DnsOutgoing, msg: DnsIncoming, move answer: DnsRecord) -> bool {
     if answer.suppressed_by_answers(msg.answers) {
         out.known_answer_count += 1
         return false
+    }
+    for existing in out.answers {
+        if existing.matches(answer) {
+            return false
+        }
     }
     out.answers.push(move answer)
     true
@@ -799,8 +832,9 @@ priv fn parser_read_rdata(
             ))
         }
         .NSEC => {
+            let rdata_end = p.offset + rdata_len
             let next_domain = parser_read_name(mut p)?
-            let bitmap = parser_read_type_bitmap(mut p)?
+            let bitmap = parser_read_type_bitmap(mut p, rdata_end)?
             .Some(DnsRecord.new_nsec(name.clone(), class, ttl, move next_domain, move bitmap, p.now_ns))
         }
         _ => .None
@@ -871,27 +905,37 @@ priv fn parser_read_ipv6(mut p: DnsParser) -> std.sys.Ipv6Addr fails { Error } {
     std.sys.Ipv6Addr.from_octets(octs)
 }
 
-priv fn parser_read_type_bitmap(mut p: DnsParser) -> Vec<u8> fails { Error } {
-    if p.data.len() - p.offset < 2 {
+priv fn parser_read_type_bitmap(mut p: DnsParser, rdata_end: u64) -> Vec<u8> fails { Error } {
+    if rdata_end > p.data.len() || p.offset >= rdata_end {
         fail .Msg("DnsIncoming is too short: ${p.data.len()} at NSEC Type Bit Map offset ${p.offset}")
     }
-    let block_num = p.data[p.offset]
-    p.offset += 1
-    if block_num != 0 {
-        fail .Msg("NSEC block number is not 0: $block_num")
+    let window0: Vec<u8> = []
+    let prev_window: Option<u8> = .None
+    while p.offset < rdata_end {
+        if rdata_end - p.offset < 2 {
+            fail .Msg("NSEC window header truncated at offset ${p.offset}")
+        }
+        let block_num = p.data[p.offset]
+        let block_len: u64 = p.data[p.offset + 1].to_u64()
+        p.offset += 2
+        if prev_window is .Some(prev) {
+            if block_num <= prev {
+                fail .Msg("NSEC window numbers must be strictly ascending: $block_num <= $prev")
+            }
+        }
+        prev_window = .Some(block_num)
+        if block_len < 1 || block_len > 32 {
+            fail .Msg("NSEC block length must be in the range 1-32: $block_len")
+        }
+        if rdata_end - p.offset < block_len {
+            fail .Msg("NSEC block overflow: ${p.offset + block_len} over RData end $rdata_end")
+        }
+        if block_num == 0 {
+            window0.push_bytes(p.data[p.offset..p.offset + block_len])
+        }
+        p.offset += block_len
     }
-    let block_len: u64 = p.data[p.offset].to_u64()
-    if block_len < 1 || block_len > 32 {
-        fail .Msg("NSEC block length must be in the range 1-32: $block_len")
-    }
-    p.offset += 1
-    if p.data.len() - p.offset < block_len {
-        fail .Msg("NSEC block overflow: ${p.offset + block_len} over RData len ${p.data.len()}")
-    }
-    let bm: Vec<u8> = Vec.with_capacity(block_len)
-    bm.push_bytes(p.data[p.offset..p.offset + block_len])
-    p.offset += block_len
-    bm
+    window0
 }
 
 priv fn parser_read_name(mut p: DnsParser) -> str fails { Error } {
@@ -935,7 +979,7 @@ priv fn read_labels(
                 std.Malformed { .. } => fail .Msg("read_labels: invalid UTF-8 in label")
             }
             wire_len += label_len + 1
-            if wire_len > MAX_NAME_BYTES {
+            if wire_len + 1 > MAX_NAME_BYTES {
                 fail .Msg("read_labels: name exceeds $MAX_NAME_BYTES bytes")
             }
             for i in 0..label.len() {
@@ -958,8 +1002,8 @@ priv fn read_labels(
                     fail .Msg("follow_pointer: u16 slice len is only ${data.len() - pointer_at}")
                 }
                 let tgt: u64 = (read_u16_be(data, pointer_at) ^ 0xC000).to_u64()
-                if tgt >= pointer_at {
-                    fail .Msg("Invalid name compression: pointer $tgt at offset $pointer_at must point backwards")
+                if tgt < MSG_HEADER_LEN || tgt >= pointer_at {
+                    fail .Msg("Invalid name compression: pointer $tgt at offset $pointer_at must point backwards past header")
                 }
                 if (data[tgt] & 0xC0) != 0xC0 {
                     break tgt

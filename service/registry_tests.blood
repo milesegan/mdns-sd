@@ -1,0 +1,244 @@
+namespace mdns_sd
+
+test "txt properties encoding, deduplication, and validation" {
+    let props = TxtProperties.from_pairs([("Path", "/one"), ("PATH", "/two"), ("flag", "")])
+    assert props.len() == 2
+    assert props.get_property_val_str("path") == .Some("/one")
+    assert props.get_property_val_str("FLAG") == .Some("")
+    assert props.get_property_val_str("missing") is .None
+
+    let encoded = encode_txt(props.properties)
+    let decoded = TxtProperties.from_bytes(encoded)
+    assert decoded == props
+
+    // Empty TXT encodes as single zero byte per RFC 6763 §6.1
+    let empty_enc = encode_txt([])
+    assert empty_enc.len() == 1 && empty_enc[0] == 0
+
+    // Invalid key containing '=' rejected by ServiceInfo.new
+    let bad_props = TxtProperties.from_pairs([("a=b", "1")])
+    let bad_svc = try {
+        ServiceInfo.new("_http._tcp.local.", "inst", "host.local.", "127.0.0.1", 80, move bad_props)?
+    }
+    assert bad_svc is .Err(.Msg(_))
+}
+
+test "service info subtype, hostname normalization, and ttl bounds" {
+    let svc = ServiceInfo.new(
+        "_printer._sub._http._tcp.local.",
+        "My.Printer",
+        "box.local.local.",
+        "192.168.1.5",
+        631,
+        TxtProperties.from_pairs([("ty", "laser")]),
+    )?
+    assert svc.get_type() == "_http._tcp.local."
+    assert svc.get_subtype() == .Some("_printer._sub._http._tcp.local.")
+    assert svc.get_fullname() == "My\\.Printer._http._tcp.local."
+    assert svc.get_hostname() == "box.local."
+    assert svc.get_port() == 631
+    assert svc.matches_type_or_subtype("_http._tcp.local.")
+    assert svc.matches_type_or_subtype("_printer._sub._http._tcp.local.")
+    assert !svc.matches_type_or_subtype("_other._tcp.local.")
+
+    let too_small = try { svc.set_host_ttl(5)? }
+    assert too_small is .Err(_)
+    svc.set_host_ttl(60)?
+    assert svc.get_host_ttl() == 60
+}
+
+test "decode_txt skips zero-length strings and empty keys" {
+    // [0, 4, '=val', 3, 'a=1', 0, 4, 'flag']
+    let raw: Vec<u8> = [0, 4, '=', 'v', 'a', 'l', 3, 'a', '=', '1', 0, 4, 'f', 'l', 'a', 'g']
+    let props = decode_txt(raw)
+    assert props.len() == 2
+    assert props[0].key == "a"
+    assert props[0].val_str() == "1"
+    assert props[1].key == "flag"
+    assert props[1].val is .None
+}
+
+test "conflict resolution renames instance and host and updates SRV" {
+    let intf = make_test_intf(1, "en0", std.sys.Ipv4Addr.from_octets([192, 168, 1, 10]))
+    let reg = DnsRegistry.new()
+    let services: Map<str, ServiceInfo> = Map.new()
+    let timers = MinTimerHeap.new()
+    let t0: u64 = 10_000_000_000
+
+    let svc = ServiceInfo.new(
+        "_http._tcp.local.",
+        "web",
+        "mybox.local.",
+        "192.168.1.10",
+        8080,
+        TxtProperties.new(),
+    )?
+    services.insert(std.text.lower(svc.fullname), svc.clone())
+
+    // Start probing via prepare_announce
+    let ann = prepare_announce(svc, intf, mut reg, true, t0, 10)
+    assert ann is .None
+    assert reg.probing.contains("web._http._tcp.local.")
+    assert reg.probing.contains("mybox.local.")
+
+    // Peer sends conflicting A record for mybox.local. with a different IP on same subnet
+    let peer_a = DnsRecord.new_address(
+        "mybox.local.",
+        .A,
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        120,
+        IpAddr.v4(192, 168, 1, 99),
+        intf.interface_id(),
+        t0 + 100 * NS_PER_MS,
+    )
+    handle_answer_conflict(peer_a, intf, mut reg, mut services, mut timers, 1, t0 + 100 * NS_PER_MS, 0)
+
+    assert reg.resolve_name("mybox.local.") == "mybox-2.local."
+    assert reg.probing.contains("mybox-2.local.")
+    assert !reg.probing.contains("mybox.local.")
+
+    // Peer sends conflicting SRV for web._http._tcp.local.
+    let peer_srv = DnsRecord.new_srv(
+        "web._http._tcp.local.",
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        120,
+        0,
+        0,
+        9999,
+        "other.local.",
+        t0 + 150 * NS_PER_MS,
+    )
+    handle_answer_conflict(peer_srv, intf, mut reg, mut services, mut timers, 1, t0 + 150 * NS_PER_MS, 0)
+    assert reg.resolve_name("web._http._tcp.local.") == "web (2)._http._tcp.local."
+}
+
+test "multicast rate limiting throttles per family independently" {
+    let reg = DnsRegistry.new()
+    let t0: u64 = 10_000_000_000
+    let rec = DnsRecord.new_pointer("_http._tcp.local.", .PTR, CLASS_IN, 4500, "a._http._tcp.local.", t0)
+
+    let out1 = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    out1.add_answer_record(rec.clone())
+    reg.apply_multicast_rate_limit(mut out1, t0, true, MULTICAST_RATE_LIMIT_MILLIS * NS_PER_MS)
+    assert out1.answers_count() == 1
+
+    // Same IPv4 family 500ms later is throttled
+    let out2 = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    out2.add_answer_record(rec.clone())
+    reg.apply_multicast_rate_limit(mut out2, t0 + 500 * NS_PER_MS, true, MULTICAST_RATE_LIMIT_MILLIS * NS_PER_MS)
+    assert out2.answers_count() == 0
+
+    // IPv6 family at same timestamp is NOT throttled
+    let out3 = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    out3.add_answer_record(rec.clone())
+    reg.apply_multicast_rate_limit(mut out3, t0 + 500 * NS_PER_MS, false, MULTICAST_RATE_LIMIT_MILLIS * NS_PER_MS)
+    assert out3.answers_count() == 1
+
+    // IPv4 after 1000ms is allowed again
+    let out4 = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    out4.add_answer_record(rec)
+    reg.apply_multicast_rate_limit(mut out4, t0 + 1000 * NS_PER_MS, true, MULTICAST_RATE_LIMIT_MILLIS * NS_PER_MS)
+    assert out4.answers_count() == 1
+}
+
+test "probe tiebreaking sorts incoming authorities and rename completion updates waiting services" {
+    let t0: u64 = 10_000_000_000
+    let probe = Probe.new(t0)
+    // Insert two A records in reverse order; Probe.insert_record must sort by full compare()
+    probe.insert_record(DnsRecord.new_address("box.local.", .A, CLASS_IN | CLASS_CACHE_FLUSH, 120, IpAddr.v4(10, 0, 0, 20), InterfaceId {}, t0))
+    probe.insert_record(DnsRecord.new_address("box.local.", .A, CLASS_IN | CLASS_CACHE_FLUSH, 120, IpAddr.v4(10, 0, 0, 10), InterfaceId {}, t0))
+    assert probe.records[0].address_ip() == .Some(IpAddr.v4(10, 0, 0, 10))
+    assert probe.records[1].address_ip() == .Some(IpAddr.v4(10, 0, 0, 20))
+
+    // Unsorted incoming authorities with lexicographically larger first IP (10.0.0.15 > 10.0.0.10) => we lose
+    let msg = DnsIncoming {
+        questions: [DnsQuestion.new("BOX.local.", .ANY, CLASS_IN)],
+        answers: [],
+        authorities: [
+            DnsRecord.new_address("BOX.local.", .A, CLASS_IN, 120, IpAddr.v4(10, 0, 0, 30), InterfaceId {}, t0),
+            DnsRecord.new_address("BOX.local.", .A, CLASS_IN, 120, IpAddr.v4(10, 0, 0, 15), InterfaceId {}, t0),
+        ],
+        additional: [],
+        id: 0,
+        flags: FLAGS_QR_QUERY,
+        num_questions: 1,
+        num_answers: 0,
+        num_authorities: 2,
+        num_additionals: 0,
+        interface_id: InterfaceId {},
+    }
+    let retry = probe.tiebreaking(msg, "box.local.", t0 + 100 * NS_PER_MS)
+    assert retry is .Some(_)
+
+    // Conflict rename completion records original -> new_name (not self-mapping) and preserves SRV waiters
+    let intf = make_test_intf(1, "en0", std.sys.Ipv4Addr.from_octets([192, 168, 1, 10]))
+    let reg = DnsRegistry.new()
+    let services: Map<str, ServiceInfo> = Map.new()
+    let timers = MinTimerHeap.new()
+    let svc = ServiceInfo.new("_http._tcp.local.", "web", "mybox.local.", "192.168.1.10", 8080, TxtProperties.new())?
+    services.insert(std.text.lower(svc.fullname), svc.clone())
+    let _ = prepare_announce(svc, intf, mut reg, true, t0, 10)
+
+    let peer_a = DnsRecord.new_address("MYBOX.local.", .A, CLASS_IN | CLASS_CACHE_FLUSH, 120, IpAddr.v4(192, 168, 1, 99), intf.interface_id(), t0 + 50 * NS_PER_MS)
+    handle_answer_conflict(peer_a, intf, mut reg, mut services, mut timers, 1, t0 + 50 * NS_PER_MS, 0)
+    assert reg.resolve_name("mybox.local.") == "mybox-2.local."
+
+    // Complete expired probes after 800ms
+    let (out, expired) = check_probing(mut reg, mut timers, t0 + 900 * NS_PER_MS)
+    assert out.questions.is_empty()
+    let (waiters, changes) = handle_expired_probes(move expired, "en0", mut reg)
+    assert waiters.contains("web._http._tcp.local.")
+    assert !changes.is_empty()
+    assert reg.resolve_name("mybox.local.") == "mybox-2.local."
+    assert !reg.name_changes.contains("mybox-2.local.")
+}
+
+test "mixed-case conflict rename completes prepare_announce without re-probing loop" {
+    let intf = make_test_intf(1, "en0", std.sys.Ipv4Addr.from_octets([192, 168, 1, 10]))
+    let reg = DnsRegistry.new()
+    let services: Map<str, ServiceInfo> = Map.new()
+    let timers = MinTimerHeap.new()
+    let t0: u64 = 10_000_000_000
+
+    let svc = ServiceInfo.new(
+        "_http._tcp.local.",
+        "MyWeb",
+        "MyBox.local.",
+        "192.168.1.10",
+        8080,
+        TxtProperties.new(),
+    )?
+    services.insert(std.text.lower(svc.fullname), svc.clone())
+
+    // Initial prepare_announce puts both mixed-case names into probing
+    assert prepare_announce(svc, intf, mut reg, true, t0, 10) is .None
+
+    // Conflict on both hostname and service instance
+    let peer_a = DnsRecord.new_address("mybox.local.", .A, CLASS_IN | CLASS_CACHE_FLUSH, 120, IpAddr.v4(192, 168, 1, 99), intf.interface_id(), t0 + 50 * NS_PER_MS)
+    handle_answer_conflict(peer_a, intf, mut reg, mut services, mut timers, 1, t0 + 50 * NS_PER_MS, 0)
+    let peer_srv = DnsRecord.new_srv("myweb._http._tcp.local.", CLASS_IN | CLASS_CACHE_FLUSH, 120, 0, 0, 9999, "other.local.", t0 + 60 * NS_PER_MS)
+    handle_answer_conflict(peer_srv, intf, mut reg, mut services, mut timers, 1, t0 + 60 * NS_PER_MS, 0)
+
+    // Finish probing after 900ms
+    let (_, expired) = check_probing(mut reg, mut timers, t0 + 950 * NS_PER_MS)
+    let (waiters, _) = handle_expired_probes(move expired, "en0", mut reg)
+    assert waiters.contains("MyWeb._http._tcp.local.")
+
+    // prepare_announce MUST now succeed with the renamed records (not re-enter probing)
+    let ann_opt = prepare_announce(svc, intf, mut reg, true, t0 + 960 * NS_PER_MS, 10)
+    assert ann_opt is .Some(_)
+    if ann_opt is .Some(out) {
+        let saw_srv = false
+        let saw_addr = false
+        for r in out.answers {
+            if r.get_type() == .SRV && r.get_name() == "MyWeb (2)._http._tcp.local." && r.srv_host() == .Some("MyBox-2.local.") {
+                saw_srv = true
+            }
+            if r.get_type() == .A && r.get_name() == "MyBox-2.local." {
+                saw_addr = true
+            }
+        }
+        assert saw_srv
+        assert saw_addr
+    }
+}

@@ -2,12 +2,15 @@
 
 Blood port of [`keepsimple1/mdns-sd`](https://github.com/keepsimple1/mdns-sd) — a Multicast DNS Service Discovery (mDNS-SD) library implementing RFC 6762, RFC 6763, and RFC 1035.
 
-## Features
+## Layout
 
-- **DNS Wire Codec (`dns_record.blood`, `dns_wire.blood`)**: Full encoding/decoding of `A`, `AAAA`, `PTR`, `CNAME`, `SRV`, `TXT`, `HINFO`, and `NSEC` records with RFC 1035 §4.1.4 name compression, backwards-only pointer loop defense, RFC 6763 §4.3 label escaping, multi-packet `TC` splitting, and RFC 6762 §17 oversized single-record support.
-- **Service Info & Registry (`service_info.blood`, `responder.blood`)**: `ServiceInfo`, `ResolvedService`, `TxtProperties`, `TxtProperty`, RFC 6762 §8.1 probing, §8.2 simultaneous probe tiebreaking, §9 conflict resolution & renaming (`foo (2)`, `host-2.local.`), §6 per-family multicast rate limiting, §6.7 legacy unicast responses, and §6.1 NSEC negative responses.
-- **Per-Interface DNS Cache (`dns_cache.blood`)**: Per-interface record tracking, RFC 6762 §10.2 cache-flush handling, §5.2 80/85/90/95% refresh schedule, §7.1 known-answer suppression, §10.4 proactive verification, live subtype tracking, and sleep-gap TTL aging.
-- **Service Daemon (`daemon.blood`, `daemon_types.blood`, `net_ffi.blood`, `c/mdns_net.c`)**: Structured-concurrency `ServiceDaemon.with_daemon` / `ServiceDaemon.with_port` and manual `(ServiceDaemon, DaemonRunner)` APIs over POSIX multicast UDP sockets with `IP_PKTINFO`/`IPV6_PKTINFO`, `getifaddrs`, `std.sys.Poll`, and `std.sys.Waker`.
+All modules live under `namespace mdns_sd` with sibling `*_tests.blood` test files:
+
+- **`lib.blood`**: Package overview, `Error`, and the `MdnsHost` capability bundle.
+- **`net/` (`types.blood`, `ffi.blood`, `c/mdns_net.c`)**: `IpAddr`, `ScopedIp`, `IfKind`, POSIX multicast UDP sockets with `IP_PKTINFO`/`IPV6_PKTINFO`, `getifaddrs`, and swappable `service MdnsNet`.
+- **`dns/` (`record.blood`, `wire.blood`, `cache.blood`)**: RFC 1035/6762/6763 wire codec (`A`, `AAAA`, `PTR`, `CNAME`, `SRV`, `TXT`, `HINFO`, `NSEC`), RFC 6763 §4.3 label escaping, multi-packet `TC` splitting, RFC 6762 §17 oversized single-record support, and per-interface DNS cache with cache-flush, 80/85/90/95% refresh, known-answer suppression, proactive verification, live subtypes, and sleep-gap aging.
+- **`service/` (`txt.blood`, `info.blood`, `registry.blood`)**: `TxtProperties`/`TxtProperty`, `ServiceInfo`/`ResolvedService`, RFC 6762 §8.1 probing, §8.2 simultaneous probe tiebreaking, §9 conflict renaming, and §6 per-family multicast rate limiting.
+- **`daemon/` (`types.blood`, `responder.blood`, `api.blood`, `loop.blood`, `browse.blood`, `query.blood`, `interfaces.blood`, `publish.blood`)**: `ServiceDaemon` (scoped `with_daemon`/`with_port` and manual `DaemonRunner`), event loop over `std.sys.Poll`/`Waker`, QU and legacy unicast responder, NSEC synthesis, and interface lifecycle tracking.
 
 ## Usage
 
@@ -27,11 +30,15 @@ provide { mdns_sd.MdnsHost, std.tasks.PoolTasks } {
         let ch = daemon.browse("_http._tcp.local.")?
         defer std.sync.Channel.release(move ch)
 
-        match ch.recv_timeout(5 * mdns_sd.NS_PER_SEC) {
-            .Ok(.ServiceResolved(svc)) => {
-                // use svc.fullname, svc.host, svc.port, svc.addresses, svc.txt_properties
+        for _ in 0..20 {
+            match ch.recv_timeout(5 * mdns_sd.NS_PER_SEC) {
+                .Ok(.ServiceResolved(svc)) => {
+                    // use svc.fullname, svc.host, svc.port, svc.addresses, svc.txt_properties
+                    break
+                }
+                .Ok(_) => ()
+                .Err(_) => break
             }
-            _ => ()
         }
     }?
 }

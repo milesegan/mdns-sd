@@ -306,7 +306,7 @@ pub fn prepare_announce(
         move resolved_host,
         now_ns,
     )
-    if dns_registry.name_changes.get_cloned(info.fullname) is .Some(new_name) {
+    if dns_registry.name_changes.get_cloned(std.text.lower(info.fullname)) is .Some(new_name) {
         srv.set_new_name(move new_name)
     }
     if !info.requires_probe || dns_registry.is_probing_done(srv, info.fullname, create_time_ns) {
@@ -322,7 +322,7 @@ pub fn prepare_announce(
         info.generate_txt(),
         now_ns,
     )
-    if dns_registry.name_changes.get_cloned(info.fullname) is .Some(new_name) {
+    if dns_registry.name_changes.get_cloned(std.text.lower(info.fullname)) is .Some(new_name) {
         txt.set_new_name(move new_name)
     }
     if !info.requires_probe || dns_registry.is_probing_done(txt, info.fullname, create_time_ns) {
@@ -342,7 +342,7 @@ pub fn prepare_announce(
             intf_id.clone(),
             now_ns,
         )
-        if dns_registry.name_changes.get_cloned(info.server) is .Some(new_name) {
+        if dns_registry.name_changes.get_cloned(std.text.lower(info.server)) is .Some(new_name) {
             dns_addr.set_new_name(move new_name)
         }
         if !info.requires_probe || dns_registry.is_probing_done(dns_addr, info.fullname, create_time_ns) {
@@ -387,7 +387,7 @@ pub fn announce_service_on_intf(
 }
 
 /// Checks probes in `dns_registry` at `now_ns`: builds probe queries to send and
-/// returns names of probes that have finished (750 ms elapsed).
+/// returns lowercase keys of probes that have finished (750 ms elapsed).
 pub fn check_probing(
     mut dns_registry: DnsRegistry,
     mut timers: MinTimerHeap,
@@ -396,12 +396,17 @@ pub fn check_probing(
     let expired_probes: Vec<str> = []
     let out = DnsOutgoing.new(FLAGS_QR_QUERY)
 
-    dns_registry.probing.for_each_mut { name, mut probe =>
+    dns_registry.probing.for_each_mut { key, mut probe =>
         if now_ns >= probe.next_send_ns {
             if probe.expired(now_ns) {
-                expired_probes.push(name.clone())
+                expired_probes.push(key.clone())
             } else {
-                out.add_question(name.clone(), .ANY)
+                let wire_name = if !probe.records.is_empty() {
+                    probe.records[0].get_name().to_owned()
+                } else {
+                    key.clone()
+                }
+                out.add_question_qu(move wire_name, .ANY)
                 for r in probe.records {
                     out.add_authority(r.clone())
                 }
@@ -423,14 +428,15 @@ pub fn handle_expired_probes(
     let waiting_services: Set<str> = Set.new()
     let name_changes: Vec<DnsNameChange> = []
 
-    for name in move expired_probes {
-        let .Some(probe) = dns_registry.probing.remove(name) else { continue }
+    for name_key in move expired_probes {
+        let .Some(probe) = dns_registry.probing.remove(name_key) else { continue }
         for r in probe.records {
             if r.get_new_name() is .Some(new_name) {
+                let orig = r.get_original_name().to_owned()
                 let new_owned = new_name.to_owned()
-                dns_registry.name_changes.insert(name.clone(), new_owned.clone())
+                dns_registry.name_changes.insert(std.text.lower(orig), new_owned.clone())
                 name_changes.push(DnsNameChange {
-                    original: r.get_original_name().to_owned(),
+                    original: move orig,
                     new_name: move new_owned,
                     rr_type: r.get_type(),
                     intf_name: intf_name.clone(),
@@ -439,9 +445,9 @@ pub fn handle_expired_probes(
         }
 
         if !probe.records.is_empty() {
-            let existing = dns_registry.active.remove(name) ?? []
+            let existing = dns_registry.active.remove(name_key) ?? []
             existing.append_move(move probe.records)
-            dns_registry.active.insert(move name, move existing)
+            dns_registry.active.insert(move name_key, move existing)
             for svc in probe.waiting_services.items_view() {
                 let _ = waiting_services.insert(svc.clone())
             }
@@ -462,8 +468,9 @@ pub fn handle_answer_conflict(
     now_ns: u64,
     probe_jitter_ms: u64,
 ) {
-    let name = answer.get_name().to_owned()
-    if !dns_registry.probing.contains(name) {
+    let ans_name = answer.get_name().to_owned()
+    let name_key = std.text.lower(ans_name)
+    if !dns_registry.probing.contains(name_key) {
         return
     }
 
@@ -474,13 +481,20 @@ pub fn handle_answer_conflict(
             if !addr_on_intf_link(my_intf, ans_ip) {
                 return
             }
-            if is_own_address(my_services, dns_registry, name, ans_ip) {
+            if is_own_address(my_services, dns_registry, ans_name, ans_ip) {
                 return
             }
         }
     }
 
-    let .Some(probe) = dns_registry.probing.remove(name) else { return }
+    let .Some(probe) = dns_registry.probing.remove(name_key) else { return }
+
+    // Preserve our probe's exact-case name when generating conflict renames.
+    let probe_exact_name = if !probe.records.is_empty() {
+        probe.records[0].get_name().to_owned()
+    } else {
+        ans_name.clone()
+    }
 
     if is_address {
         let any_match = for r in probe.records {
@@ -491,7 +505,7 @@ pub fn handle_answer_conflict(
             false
         }
         if any_match {
-            dns_registry.probing.insert(move name, move probe)
+            dns_registry.probing.insert(move name_key, move probe)
             return
         }
     }
@@ -508,11 +522,11 @@ pub fn handle_answer_conflict(
         false
     }
     if !found_conflict {
-        dns_registry.probing.insert(move name, move probe)
+        dns_registry.probing.insert(move name_key, move probe)
         return
     }
 
-    let new_name = if is_address { hostname_change(name) } else { name_change(name) }
+    let new_name = if is_address { hostname_change(probe_exact_name) } else { name_change(probe_exact_name) }
 
     let new_records: Vec<DnsRecord> = []
     let kept_probe_records: Vec<DnsRecord> = []
@@ -527,8 +541,8 @@ pub fn handle_answer_conflict(
     }
     probe.records = move kept_probe_records
 
-    // Also move active records of the same group under `name` to the new probe.
-    if dns_registry.active.remove(name) is .Some(active_recs) {
+    // Also move active records of the same group under `name_key` to the new probe.
+    if dns_registry.active.remove(name_key) is .Some(active_recs) {
         let kept_active: Vec<DnsRecord> = []
         for r in move active_recs {
             let rty = r.get_type()
@@ -551,7 +565,7 @@ pub fn handle_answer_conflict(
             }
         }
         if !kept_active.is_empty() {
-            dns_registry.active.insert(name.clone(), move kept_active)
+            dns_registry.active.insert(name_key.clone(), move kept_active)
         }
     }
 
@@ -561,16 +575,16 @@ pub fn handle_answer_conflict(
 
     let waiting_services = probe.waiting_services.clone()
     if !probe.records.is_empty() {
-        dns_registry.probing.insert(name.clone(), move probe)
+        dns_registry.probing.insert(name_key.clone(), move probe)
     }
 
-    dns_registry.forget_announced_name(name)
+    dns_registry.forget_announced_name(probe_exact_name)
 
     if is_address {
         my_services.for_each { _, service =>
             let original = service.server
             let resolved = dns_registry.resolve_name(original)
-            if std.text.eq_ignore_ascii_case(original, name) || std.text.eq_ignore_ascii_case(resolved, name) {
+            if std.text.eq_ignore_ascii_case(original, probe_exact_name) || std.text.eq_ignore_ascii_case(resolved, probe_exact_name) {
                 let _ = waiting_services.insert(service.fullname.clone())
             }
         }
@@ -585,12 +599,13 @@ pub fn handle_answer_conflict(
     let create_time_ns = sat_add_u64(now_ns, probe_jitter_ms * NS_PER_MS)
     for rec in move new_records {
         let rec_name = rec.get_name().to_owned()
-        if dns_registry.update_hostname(name, rec_name, create_time_ns) {
+        let rec_key = std.text.lower(rec_name)
+        if dns_registry.update_hostname(probe_exact_name, rec_name, create_time_ns) {
             timers.push(create_time_ns)
         }
-        dns_registry.name_changes.insert(rec.get_original_name().to_owned(), rec_name.clone())
+        dns_registry.name_changes.insert(std.text.lower(rec.get_original_name().to_owned()), rec_name.clone())
 
-        let new_probe = if dns_registry.probing.remove(rec_name) is .Some(p) {
+        let new_probe = if dns_registry.probing.remove(rec_key) is .Some(p) {
             p
         } else {
             let p = Probe.new(create_time_ns)
@@ -601,7 +616,7 @@ pub fn handle_answer_conflict(
         for svc in waiting_services.items_view() {
             let _ = new_probe.waiting_services.insert(svc.clone())
         }
-        dns_registry.probing.insert(move rec_name, move new_probe)
+        dns_registry.probing.insert(move rec_key, move new_probe)
     }
 }
 

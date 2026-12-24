@@ -141,7 +141,7 @@ test "dns wire goodbye ttl 0 becomes ttl 1 in response" {
     assert parsed.answers[0].get_ttl() == 1
 }
 
-test "dns wire rejects forward or self compression pointers" {
+test "dns wire rejects forward, self, and header compression pointers" {
     // 12-byte header with 1 question, followed by pointer 0xC0 0x0C pointing to itself (offset 12)
     let raw: Vec<u8> = [
         0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
@@ -149,6 +149,14 @@ test "dns wire rejects forward or self compression pointers" {
     ]
     let res = try { DnsIncoming.parse(raw, InterfaceId {}, 0)? }
     assert res is .Err(_)
+
+    // Pointer 0xC0 0x00 pointing into the 12-byte DNS header must be rejected (RFC 1035 §4.1.4)
+    let hdr_ptr: Vec<u8> = [
+        0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+        0xC0, 0x00, 0, 12, 0, 1,
+    ]
+    let res2 = try { DnsIncoming.parse(hdr_ptr, InterfaceId {}, 0)? }
+    assert res2 is .Err(_)
 }
 
 test "dns wire multi-packet query sets TC flag on non-final packets" {
@@ -222,4 +230,180 @@ test "escaped label wire length and truncation preserve escape pairs" {
     assert escaped_label_wire_len("a\\.b\\\\c") == 5
     assert truncate_label_to_wire_len("a\\.b", 2) == "a\\."
     assert truncate_label_to_wire_len("a\\.b", 1) == "a"
+
+    // Trailing escaped dot vs trailing unescaped dot after escaped backslash
+    let l1 = parse_escaped_name("foo\\.")
+    assert l1.len() == 1
+    assert l1[0] == "foo."
+    let l2 = parse_escaped_name("foo\\\\.")
+    assert l2.len() == 1
+    assert l2[0] == "foo\\"
+}
+
+test "hinfo and cname wire roundtrip and multi-window nsec parsing" {
+    let now: u64 = 1_000_000_000
+    let intf = InterfaceId { name: "lo0", index: 1 }
+
+    let out = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    out.add_answer_record(DnsRecord.new_host_info(
+        "box.local.",
+        .HINFO,
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        120,
+        "ARM64",
+        "macOS",
+        now,
+    ))
+    out.add_answer_record(DnsRecord.new_pointer(
+        "alias.local.",
+        .CNAME,
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        120,
+        "target.local.",
+        now,
+    ))
+    let pkts = out.to_data_on_wire(MAX_PKT_DEFAULT, true)
+    assert pkts.len() == 1
+    let parsed = DnsIncoming.parse(pkts[0], intf.clone(), now)?
+    assert parsed.answers.len() == 2
+    if parsed.answers[0].data is .HostInfo { cpu, os } {
+        assert cpu == "ARM64"
+        assert os == "macOS"
+    } else {
+        assert false
+    }
+    assert parsed.answers[1].get_type() == .CNAME
+    assert parsed.answers[1].ptr_alias() == .Some("target.local.")
+
+    // Multi-window NSEC (window 0 for A + window 1 for type 256)
+    let raw_nsec: Vec<u8> = [
+        // DNS header: 1 answer, QR|AA
+        0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0,
+        // owner: h.local.
+        1, 'h', 5, 'l', 'o', 'c', 'a', 'l', 0,
+        // type NSEC (47), class IN, ttl 120
+        0, 47, 0, 1, 0, 0, 0, 120,
+        // rdlength = 9 (name h.local.) + 3 (win 0) + 3 (win 1) = 15
+        0, 15,
+        1, 'h', 5, 'l', 'o', 'c', 'a', 'l', 0,
+        0, 1, 0x40,
+        1, 1, 0x80,
+    ]
+    let parsed_nsec = DnsIncoming.parse(raw_nsec, intf, now)?
+    assert parsed_nsec.answers.len() == 1
+    if parsed_nsec.answers[0].data is .NSec { type_bitmap, .. } {
+        let types = nsec_bitmap_types(type_bitmap)
+        assert types.len() == 1
+        assert types[0] == 1
+    } else {
+        assert false
+    }
+
+    // Distinct NSEC bitmaps of equal length produce distinct rdata_print keys
+    let n1 = DnsRecord.new_nsec("h.local.", CLASS_IN, 120, "h.local.", [0x40], now)
+    let n2 = DnsRecord.new_nsec("h.local.", CLASS_IN, 120, "h.local.", [0x20], now)
+    assert n1.rdata_print() != n2.rdata_print()
+}
+
+test "wire rejects names exceeding 255 bytes on encode and decode" {
+    // 5 labels of 51 bytes = 5 * 52 + 1 = 261 wire bytes (> 255)
+    let label51 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let too_long = "$label51.$label51.$label51.$label51.$label51."
+    let pkt = DnsOutPacket.new(MAX_PKT_DEFAULT)
+    let w_res = try { pkt.write_name(too_long)? }
+    assert w_res is .Err(.NameTooLong)
+
+    // Wire name of exactly 256 bytes (4 * (62 + 1) + (2 + 1) + 1 = 252 + 3 + 1 = 256)
+    let raw: Vec<u8> = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    for _ in 0..4 {
+        raw.push_byte(62)
+        for _ in 0..62 { raw.push_byte('a') }
+    }
+    raw.push_byte(2)
+    raw.push_byte('b')
+    raw.push_byte('c')
+    raw.push_byte(0)
+    raw.push_byte(0)
+    raw.push_byte(1)
+    raw.push_byte(0)
+    raw.push_byte(1)
+    let d_res = try { DnsIncoming.parse(raw, InterfaceId {}, 0)? }
+    assert d_res is .Err(_)
+}
+
+test "known answer suppression ignores cache_flush, case, and interface_id; wire rdata compare" {
+    let now: u64 = 1_000_000_000
+    let ours = DnsRecord.new_address(
+        "MyHost.local.",
+        .A,
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        120,
+        IpAddr.v4(10, 0, 0, 5),
+        InterfaceId { name: "en0", index: 1 },
+        now,
+    )
+    let ka = DnsRecord.new_address(
+        "myhost.local.",
+        .A,
+        CLASS_IN,
+        100,
+        IpAddr.v4(10, 0, 0, 5),
+        InterfaceId { name: "en1", index: 2 },
+        now,
+    )
+    assert ours.matches(ka)
+    assert ours.suppressed_by_answer(ka)
+
+    // RFC 6762 §8.2 wire-format comparison: "ab.local." (0x02 'a' 'b'...) > "b.local." (0x01 'b'...)
+    let srv_ab = DnsRecord.new_srv("s._http._tcp.local.", CLASS_IN, 120, 0, 0, 80, "ab.local.", now)
+    let srv_b = DnsRecord.new_srv("s._http._tcp.local.", CLASS_IN, 120, 0, 0, 80, "b.local.", now)
+    assert srv_ab.compare(srv_b) == .Greater
+    assert srv_b.compare(srv_ab) == .Less
+
+    // DnsOutgoing.add_answer deduplicates identical answers
+    let empty_in = DnsIncoming {
+        questions: [],
+        answers: [],
+        authorities: [],
+        additional: [],
+        id: 0,
+        flags: FLAGS_QR_QUERY,
+        num_questions: 0,
+        num_answers: 0,
+        num_authorities: 0,
+        num_additionals: 0,
+        interface_id: InterfaceId {},
+    }
+    let out = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    assert out.add_answer(empty_in, ours.clone())
+    assert !out.add_answer(empty_in, ka)
+    assert out.answers_count() == 1
+
+    // TTL <= 1 record does not schedule an 80% refresh before expiration
+    let gb = DnsRecord.new_address("h.local.", .A, CLASS_IN, 1, IpAddr.v4(10, 0, 0, 5), InterfaceId {}, now)
+    assert gb.get_refresh_time() == gb.get_expire_time()
+}
+
+test "dns wire allows single oversized TXT record up to RFC 6762 section 17 ceiling" {
+    let now: u64 = 1_000_000_000
+    // Build a 2000-byte TXT RDATA (> MAX_PKT_DEFAULT 1460, < MAX_PKT_ABSOLUTE_IPV4 8972)
+    let big_txt: Vec<u8> = []
+    for _ in 0..10 {
+        big_txt.push_byte(199)
+        for _ in 0..199 {
+            big_txt.push_byte('x')
+        }
+    }
+    let out = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    out.add_answer_record(DnsRecord.new_txt("big._http._tcp.local.", CLASS_IN | CLASS_CACHE_FLUSH, 4500, move big_txt, now))
+    let pkts = out.to_data_on_wire(MAX_PKT_DEFAULT, true)
+    assert pkts.len() == 1
+    assert pkts[0].len() > MAX_PKT_DEFAULT
+    let parsed = DnsIncoming.parse(pkts[0], InterfaceId {}, now)?
+    assert parsed.answers.len() == 1
+    if parsed.answers[0].txt_bytes() is .Some(bytes) {
+        assert bytes.len() == 2000
+    } else {
+        assert false
+    }
 }

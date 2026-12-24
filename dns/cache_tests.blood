@@ -1,0 +1,284 @@
+namespace mdns_sd
+
+priv fn make_test_intf(idx: u32, name: str, ip: std.sys.Ipv4Addr) -> MyIntf {
+    let addrs: Set<IfAddr> = Set.new()
+    let mask = std.sys.Ipv4Addr.from_octets([255, 255, 255, 0])
+    let _ = addrs.insert(.V4 { ip, netmask: mask })
+    MyIntf {
+        name: name.clone(),
+        index: idx,
+        addrs: move addrs,
+        max_packet_size_v4: MAX_PKT_DEFAULT,
+        max_packet_size_v6: MAX_PKT_DEFAULT,
+    }
+}
+
+test "dns cache upsert, cache flush, refresh, known answers, and expiration" {
+    let cache = DnsCache.new()
+    let intf = make_test_intf(1, "en0", std.sys.Ipv4Addr.from_octets([192, 168, 1, 10]))
+    let t0: u64 = 10_000_000_000
+    let timers: Vec<u64> = []
+
+    // Record not for us on empty cache is dropped
+    let ptr_ignored = DnsRecord.new_pointer("_other._tcp.local.", .PTR, CLASS_IN, 100, "x._other._tcp.local.", t0)
+    assert cache.add_or_update(intf, move ptr_ignored, mut timers, false, t0) is .None
+    assert cache.ptr_count() == 0
+
+    // Record for us is cached
+    let ptr = DnsRecord.new_pointer("_http._tcp.local.", .PTR, CLASS_IN, 100, "web._http._tcp.local.", t0)
+    let r1 = cache.add_or_update(intf, move ptr, mut timers, true, t0)
+    assert r1 is .Some(res) && res.is_new
+    assert cache.ptr_count() == 1
+
+    // Known answer included before half-life, excluded after half-life (50s)
+    let ka_early = cache.get_known_answers("_http._tcp.local.", .PTR, t0 + 30 * NS_PER_SEC)
+    assert ka_early.len() == 1
+    let ka_late = cache.get_known_answers("_http._tcp.local.", .PTR, t0 + 55 * NS_PER_SEC)
+    assert ka_late.is_empty()
+
+    // Refresh due at 80% (80s) -> advances to 85% (85s)
+    let due_80 = cache.refresh_due_ptr("_http._tcp.local.", t0 + 80 * NS_PER_SEC)
+    assert due_80.len() == 1
+    assert due_80.contains(t0 + 85 * NS_PER_SEC)
+
+    // Sleep aging by 100s expires the PTR record
+    cache.age_records(100 * NS_PER_SEC)
+    let evict = cache.evict_expired_services(t0 + 1 * NS_PER_SEC)
+    assert evict.removed_instances.contains("_http._tcp.local.")
+    assert cache.ptr_count() == 0
+}
+
+test "dns cache cache-flush shortens stale record on same interface" {
+    let cache = DnsCache.new()
+    let intf = make_test_intf(2, "en0", std.sys.Ipv4Addr.from_octets([192, 168, 1, 10]))
+    let t0: u64 = 10_000_000_000
+    let timers: Vec<u64> = []
+
+    let old_a = DnsRecord.new_address(
+        "box.local.",
+        .A,
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        120,
+        IpAddr.v4(192, 168, 1, 20),
+        intf.interface_id(),
+        t0,
+    )
+    let _ = cache.add_or_update(intf, move old_a, mut timers, true, t0)
+
+    // 5 seconds later, a new A record with cache-flush arrives on the same interface
+    let t5 = t0 + 5 * NS_PER_SEC
+    let new_a = DnsRecord.new_address(
+        "box.local.",
+        .A,
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        120,
+        IpAddr.v4(192, 168, 1, 21),
+        intf.interface_id(),
+        t5,
+    )
+    let _ = cache.add_or_update(intf, move new_a, mut timers, true, t5)
+
+    // 2 seconds later (t0 + 7s), the flushed old record expires while the new one remains
+    let expired = cache.evict_expired_addr(t5 + 2 * NS_PER_SEC)
+    assert expired.contains("box.local.")
+    assert cache.addr_count() == 1
+}
+
+test "cache goodbye flush, subtype SRV expiry, shared remove_service_type, NSEC eviction, and hostname refresh" {
+    let cache = DnsCache.new()
+    let intf1 = make_test_intf(1, "en0", std.sys.Ipv4Addr.from_octets([192, 168, 1, 10]))
+    let intf2 = make_test_intf(2, "en1", std.sys.Ipv4Addr.from_octets([192, 168, 2, 10]))
+    let t0: u64 = 10_000_000_000
+    let timers: Vec<u64> = []
+
+    // Goodbye (cache_flush=false, ttl=1) must shorten existing cache_flush=true record in place
+    let _ = cache.add_or_update(
+        intf1,
+        DnsRecord.new_address("host.local.", .A, CLASS_IN | CLASS_CACHE_FLUSH, 120, IpAddr.v4(192, 168, 1, 50), intf1.interface_id(), t0),
+        mut timers,
+        true,
+        t0,
+    )
+    let _ = cache.add_or_update(
+        intf1,
+        DnsRecord.new_address("host.local.", .A, CLASS_IN, 1, IpAddr.v4(192, 168, 1, 50), intf1.interface_id(), t0 + 100 * NS_PER_MS),
+        mut timers,
+        true,
+        t0 + 100 * NS_PER_MS,
+    )
+    assert cache.addr_count() == 1
+    // Expiring-soon goodbye address is filtered out of get_addresses_for_host
+    assert cache.get_addresses_for_host("host.local.", t0 + 200 * NS_PER_MS).is_empty()
+
+    // Multi-interface remove() recognizes identical IP on another interface
+    let _ = cache.add_or_update(
+        intf1,
+        DnsRecord.new_address("multi.local.", .A, CLASS_IN | CLASS_CACHE_FLUSH, 120, IpAddr.v4(10, 0, 0, 1), intf1.interface_id(), t0),
+        mut timers,
+        true,
+        t0,
+    )
+    let _ = cache.add_or_update(
+        intf2,
+        DnsRecord.new_address("multi.local.", .A, CLASS_IN | CLASS_CACHE_FLUSH, 120, IpAddr.v4(10, 0, 0, 1), intf2.interface_id(), t0),
+        mut timers,
+        true,
+        t0,
+    )
+    let gone_everywhere = cache.remove(
+        DnsRecord.new_address("multi.local.", .A, CLASS_IN, 0, IpAddr.v4(10, 0, 0, 1), intf1.interface_id(), t0),
+        1,
+    )
+    assert !gone_everywhere
+    assert cache.addr_count() == 2
+
+    // Primary + subtype PTR sharing one SRV: SRV expiry notifies BOTH primary and subtype
+    let ty = "_http._tcp.local."
+    let sub = "_web._sub._http._tcp.local."
+    let inst = "app._http._tcp.local."
+    let _ = cache.add_or_update(intf1, DnsRecord.new_pointer(ty.clone(), .PTR, CLASS_IN, 4500, inst.clone(), t0), mut timers, true, t0)
+    let _ = cache.add_or_update(intf1, DnsRecord.new_pointer(sub.clone(), .PTR, CLASS_IN, 4500, inst.clone(), t0), mut timers, true, t0)
+    let _ = cache.add_or_update(intf1, DnsRecord.new_srv(inst.clone(), CLASS_IN | CLASS_CACHE_FLUSH, 10, 0, 0, 80, "app.local.", t0), mut timers, true, t0)
+    let _ = cache.add_or_update(intf1, DnsRecord.new_nsec("app.local.", CLASS_IN | CLASS_CACHE_FLUSH, 10, "app.local.", [0x40], t0), mut timers, true, t0)
+    assert cache.nsec_count() == 1
+
+    let ev = cache.evict_expired_services(t0 + 11 * NS_PER_SEC)
+    assert cache.nsec_count() == 0
+    assert ev.removed_instances.get_view(ty) is .Some(s1) && s1.contains(inst)
+    assert ev.removed_instances.get_view(sub) is .Some(s2) && s2.contains(inst)
+
+    // remove_service_type preserves shared subtype SRV/TXT and active hostname-resolver ADDR
+    let _ = cache.add_or_update(intf1, DnsRecord.new_srv(inst.clone(), CLASS_IN | CLASS_CACHE_FLUSH, 120, 0, 0, 80, "shared.local.", t0), mut timers, true, t0)
+    let _ = cache.add_or_update(intf1, DnsRecord.new_address("shared.local.", .A, CLASS_IN | CLASS_CACHE_FLUSH, 120, IpAddr.v4(10, 0, 0, 9), intf1.interface_id(), t0), mut timers, true, t0)
+    let active_hr: Set<str> = Set.new()
+    let _ = active_hr.insert("shared.local.")
+    cache.remove_service_type(ty, active_hr)
+    assert cache.get_srv(inst) is .Some(_)
+    cache.remove_service_type(sub, active_hr)
+    assert cache.get_srv(inst) is .None
+    assert cache.get_addr("shared.local.") is .Some(_)
+
+    // Hostname resolution refresh advances 80% -> 85% and deduplicates multiple IPv4 records into 1 A query
+    let _ = cache.add_or_update(intf2, DnsRecord.new_address("shared.local.", .A, CLASS_IN | CLASS_CACHE_FLUSH, 120, IpAddr.v4(10, 0, 0, 10), intf2.interface_id(), t0), mut timers, true, t0)
+    let (q80, t80) = cache.refresh_due_hostname_resolutions("shared.local.", t0 + 97 * NS_PER_SEC)
+    assert q80.len() == 1
+    assert !t80.is_empty()
+    let (q85, t85) = cache.refresh_due_hostname_resolutions("shared.local.", t0 + 103 * NS_PER_SEC)
+    assert q85.len() == 1
+    assert !t85.is_empty()
+}
+
+test "multi-interface addr is_new, subtype remove_records_on_intf, known answers, and mixed-case subtype query" {
+    let cache = DnsCache.new()
+    let intf1 = make_test_intf(1, "en0", std.sys.Ipv4Addr.from_octets([192, 168, 1, 10]))
+    let intf2 = make_test_intf(2, "en1", std.sys.Ipv4Addr.from_octets([192, 168, 2, 10]))
+    let t0: u64 = 10_000_000_000
+    let timers: Vec<u64> = []
+
+    // Same IPv6 link-local on two interfaces must report is_new == true on the second interface
+    let ll = IpAddr.v6([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    let r1 = cache.add_or_update(intf1, DnsRecord.new_address("ll.local.", .AAAA, CLASS_IN | CLASS_CACHE_FLUSH, 120, ll, intf1.interface_id(), t0), mut timers, true, t0)
+    assert r1 is .Some(res1) && res1.is_new
+    let r2 = cache.add_or_update(intf2, DnsRecord.new_address("ll.local.", .AAAA, CLASS_IN | CLASS_CACHE_FLUSH, 120, ll, intf2.interface_id(), t0), mut timers, true, t0)
+    assert r2 is .Some(res2) && res2.is_new
+
+    // get_known_answers must not mix shared A and AAAA records
+    let _ = cache.add_or_update(intf1, DnsRecord.new_address("dual.local.", .A, CLASS_IN, 120, IpAddr.v4(10, 0, 0, 1), intf1.interface_id(), t0), mut timers, true, t0)
+    let _ = cache.add_or_update(intf1, DnsRecord.new_address("dual.local.", .AAAA, CLASS_IN, 120, ll, intf1.interface_id(), t0), mut timers, true, t0)
+    let ka_a = cache.get_known_answers("dual.local.", .A, t0 + 10 * NS_PER_SEC)
+    assert ka_a.len() == 1
+    assert ka_a[0].get_type() == .A
+    let ka_aaaa = cache.get_known_answers("dual.local.", .AAAA, t0 + 10 * NS_PER_SEC)
+    assert ka_aaaa.len() == 1
+    assert ka_aaaa[0].get_type() == .AAAA
+
+    // remove_records_on_intf(en0) keeps en1 SRV/TXT when en0 had a subtype PTR and both had primary PTR
+    let ty = "_http._tcp.local."
+    let sub = "_web._sub._http._tcp.local."
+    let inst = "app._http._tcp.local."
+    let _ = cache.add_or_update(intf1, DnsRecord.new_pointer(ty.clone(), .PTR, CLASS_IN, 4500, inst.clone(), t0), mut timers, true, t0)
+    let _ = cache.add_or_update(intf2, DnsRecord.new_pointer(ty.clone(), .PTR, CLASS_IN, 4500, inst.clone(), t0), mut timers, true, t0)
+    let _ = cache.add_or_update(intf1, DnsRecord.new_pointer(sub.clone(), .PTR, CLASS_IN, 4500, inst.clone(), t0), mut timers, true, t0)
+    let _ = cache.add_or_update(intf1, DnsRecord.new_srv(inst.clone(), CLASS_IN | CLASS_CACHE_FLUSH, 120, 0, 0, 80, "app.local.", t0), mut timers, true, t0)
+    let _ = cache.add_or_update(intf2, DnsRecord.new_srv(inst.clone(), CLASS_IN | CLASS_CACHE_FLUSH, 120, 0, 0, 80, "app.local.", t0), mut timers, true, t0)
+    let _ = cache.remove_records_on_intf(intf1.interface_id())
+    assert cache.get_srv(inst) is .Some(rem_srv) && rem_srv.len() == 1
+
+    // add_answer_with_additionals matches mixed-case subtype question without duplicating subtype PTR in additionals
+    let svc = ServiceInfo.new(sub, "app", "app.local.", "192.168.1.10", 80, TxtProperties.new())?
+    let reg = DnsRegistry.new()
+    let q_msg = DnsIncoming {
+        questions: [
+            DnsQuestion.new("_http._tcp.local.", .PTR, CLASS_IN),
+            DnsQuestion.new("_WEB._SUB._HTTP._TCP.LOCAL.", .PTR, CLASS_IN),
+        ],
+        answers: [],
+        authorities: [],
+        additional: [],
+        id: 0,
+        flags: FLAGS_QR_QUERY,
+        num_questions: 2,
+        num_answers: 0,
+        num_authorities: 0,
+        num_additionals: 0,
+        interface_id: intf1.interface_id(),
+    }
+    let out = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    out.add_answer_with_additionals(q_msg, "_http._tcp.local.", svc, intf1, reg, true, t0)
+    let has_sub_in_addi = false
+    for r in out.additionals {
+        if r.get_type() == .PTR && std.text.eq_ignore_ascii_case(r.get_name().to_owned(), sub) {
+            has_sub_in_addi = true
+        }
+    }
+    assert !has_sub_in_addi
+}
+
+test "service_verify_queries, sleep aging deadlines, forget_service_records, and off-link unicast check" {
+    let cache = DnsCache.new()
+    let intf = make_test_intf(1, "en0", std.sys.Ipv4Addr.from_octets([192, 168, 1, 10]))
+    let t0: u64 = 100_000_000_000
+    let timers: Vec<u64> = []
+
+    let inst = "svc._http._tcp.local."
+    let _ = cache.add_or_update(intf, DnsRecord.new_srv(inst.clone(), CLASS_IN | CLASS_CACHE_FLUSH, 120, 0, 0, 80, "verify-host.local.", t0), mut timers, true, t0)
+    let _ = cache.add_or_update(intf, DnsRecord.new_address("verify-host.local.", .A, CLASS_IN | CLASS_CACHE_FLUSH, 120, IpAddr.v4(192, 168, 1, 20), intf.interface_id(), t0), mut timers, true, t0)
+
+    let tightened = t0 + 5 * NS_PER_SEC
+    let qv = cache.service_verify_queries(inst, .Some(tightened))
+    assert qv.len() == 3
+    if cache.get_srv(inst) is .Some(srvs) {
+        assert srvs[0].record.get_expire_time() == tightened
+    } else {
+        assert false
+    }
+
+    // Sleep aging shifts deadlines earlier and returns them for timer re-arming
+    let aged = cache.age_records(2 * NS_PER_SEC)
+    assert !aged.is_empty()
+    let has_tightened = false
+    for d in aged {
+        if d == tightened - 2 * NS_PER_SEC {
+            has_tightened = true
+        }
+    }
+    assert has_tightened
+
+    // forget_service_records removes probing/active SRV/TXT while leaving shared host probe intact
+    let reg = DnsRegistry.new()
+    let svc = ServiceInfo.new("_http._tcp.local.", "gone", "shared-host.local.", "192.168.1.10", 8080, TxtProperties.new())?
+    let _ = prepare_announce(svc, intf, mut reg, true, t0, 10)
+    assert reg.probing.contains("gone._http._tcp.local.")
+    assert reg.probing.contains("shared-host.local.")
+    reg.forget_service_records("gone._http._tcp.local.")
+    assert !reg.probing.contains("gone._http._tcp.local.")
+    assert reg.probing.contains("shared-host.local.")
+    if reg.probing.get_view("shared-host.local.") is .Some(hp) {
+        assert !hp.waiting_services.contains("gone._http._tcp.local.")
+    }
+
+    // Off-link unicast detection
+    assert !is_off_link_unicast(.V4(GROUP_ADDR_V4), IpAddr.v4(8, 8, 8, 8), intf.addrs)
+    assert !is_off_link_unicast(IpAddr.v4(192, 168, 1, 10), IpAddr.v4(192, 168, 1, 55), intf.addrs)
+    assert is_off_link_unicast(IpAddr.v4(192, 168, 1, 10), IpAddr.v4(10, 0, 0, 5), intf.addrs)
+}

@@ -1,0 +1,599 @@
+namespace mdns_sd
+
+priv linear struct Zeroconf {
+    port: u16
+    my_intfs: Map<u32, MyIntf>
+    ipv4_fd: Option<i32>
+    ipv6_fd: Option<i32>
+    my_services: Map<str, ServiceInfo>
+    cache: DnsCache
+    dns_registry_map: Map<u32, DnsRegistry>
+    service_queriers: Vec<ServiceSub>
+    hostname_resolvers: Vec<HostnameSub>
+    retransmissions: Vec<ReRun>
+    delayed_responses: Vec<DelayedResponse>
+    counters: Map<str, i64>
+    poller: std.sys.Poller
+    monitors: Vec<std.sync.Sink<DaemonEvent>>
+    service_name_len_max: u8
+    ip_check_interval_ms: u64
+    next_ip_check_ns: Option<u64>
+    max_packet_sizes: Vec<MaxPacketSizeSelection>
+    if_selections: Vec<IfSelection>
+    timers: MinTimerHeap
+    ipv4_socket_state: SocketState
+    ipv6_socket_state: SocketState
+    join_failures: Map<(u32, bool), JoinFailure>
+    pending_resolves: Set<str>
+    resolved: Set<str>
+    multicast_loop_v4: bool
+    multicast_loop_v6: bool
+    accept_unsolicited: bool
+    include_apple_p2p: bool
+    pending_invalid_intfs: Vec<NetInterface>
+    recv_buf: Vec<u8>
+    waker: std.sys.Waker
+}
+
+priv fn zeroconf_new(
+    move waker: std.sys.Waker,
+    move poller: std.sys.Poller,
+    ipv4_fd: Option<i32>,
+    ipv6_fd: Option<i32>,
+    move ipv4_socket_state: SocketState,
+    move ipv6_socket_state: SocketState,
+    port: u16,
+) -> Zeroconf needs { MdnsNet } {
+    let my_ifaddrs = my_ip_interfaces(true, false)
+    let my_intfs: Map<u32, MyIntf> = Map.new()
+    let dns_registry_map: Map<u32, DnsRegistry> = Map.new()
+    let join_failures: Map<(u32, bool), JoinFailure> = Map.new()
+
+    for intf in my_ifaddrs {
+        let fd_opt = if intf.ip().is_ipv4() { ipv4_fd } else { ipv6_fd }
+        let .Some(fd) = fd_opt else { continue }
+        if add_intf_addr(mut my_intfs, mut join_failures, fd, intf) {
+            if !dns_registry_map.contains(intf.index) {
+                dns_registry_map.insert(intf.index, DnsRegistry.new())
+            }
+        }
+    }
+
+    Zeroconf {
+        port,
+        my_intfs: move my_intfs,
+        ipv4_fd,
+        ipv6_fd,
+        my_services: Map.new(),
+        cache: DnsCache.new(),
+        dns_registry_map: move dns_registry_map,
+        service_queriers: Vec.new_linear(),
+        hostname_resolvers: Vec.new_linear(),
+        retransmissions: [],
+        delayed_responses: [],
+        counters: Map.new(),
+        poller: move poller,
+        monitors: Vec.new_linear(),
+        service_name_len_max: SERVICE_NAME_LEN_MAX_DEFAULT,
+        ip_check_interval_ms: IP_CHECK_INTERVAL_IN_SECS_DEFAULT.to_u64() * 1000,
+        next_ip_check_ns: .None,
+        max_packet_sizes: [],
+        if_selections: [],
+        timers: MinTimerHeap.new(),
+        ipv4_socket_state: move ipv4_socket_state,
+        ipv6_socket_state: move ipv6_socket_state,
+        join_failures: move join_failures,
+        pending_resolves: Set.new(),
+        resolved: Set.new(),
+        multicast_loop_v4: true,
+        multicast_loop_v6: true,
+        accept_unsolicited: false,
+        include_apple_p2p: false,
+        pending_invalid_intfs: [],
+        recv_buf: Vec.zeroed_u8(max_pkt_absolute(true) + 1),
+        waker: move waker,
+    }
+}
+
+priv fn drop_zeroconf(move zc: Zeroconf) needs { MdnsNet, std.sys.Poll } {
+    let Zeroconf {
+        ipv4_fd,
+        ipv6_fd,
+        poller,
+        service_queriers,
+        hostname_resolvers,
+        monitors,
+        waker,
+        ..
+    } = move zc
+    if ipv4_fd is .Some(fd) {
+        let _ = try { std.sys.Poll.deregister(mut poller, fd)? }
+        MdnsNet.close_fd(fd)
+    }
+    if ipv6_fd is .Some(fd) {
+        let _ = try { std.sys.Poll.deregister(mut poller, fd)? }
+        MdnsNet.close_fd(fd)
+    }
+    let _ = try { std.sys.Poll.close(mut poller)? }
+    service_queriers.drain_with { move s => drop_service_sub(move s) }
+    hostname_resolvers.drain_with { move h => drop_hostname_sub(move h) }
+    monitors.drain_with { move m => std.sync.Sink.release(move m) }
+    std.sys.Waker.release(move waker)
+}
+
+priv fn zc_queue_invalid_intfs(mut zc: Zeroconf, move intfs: Vec<NetInterface>) {
+    if intfs.is_empty() {
+        return
+    }
+    zc.pending_invalid_intfs.append_move(move intfs)
+    std.sys.Waker.wake(zc.waker)
+}
+
+priv fn zc_process_pending_invalid_intfs(mut zc: Zeroconf) needs {
+    MdnsNet, std.sys.Clock, std.sys.Random
+} {
+    if zc.pending_invalid_intfs.is_empty() {
+        return
+    }
+    let invalid = std.mem.replace(mut zc.pending_invalid_intfs, [])
+    let current = my_ip_interfaces(true, zc.include_apple_p2p)
+    for intf in invalid {
+        zc_del_interface_addr(mut zc, intf, current)
+    }
+    zc_check_ip_changes(mut zc)
+}
+
+priv fn zc_drain_reg_timers(mut zc: Zeroconf, mut reg: DnsRegistry) {
+    for t in reg.new_timers {
+        zc.timers.push(t)
+    }
+    reg.new_timers.clear()
+}
+
+priv fn zc_add_timer(mut zc: Zeroconf, at_ns: u64) {
+    zc.timers.push(at_ns)
+}
+
+priv fn zc_add_retransmission(mut zc: Zeroconf, next_time_ns: u64, move action: ScheduledAction) {
+    zc.retransmissions.push(ReRun { next_time_ns, action: move action })
+    zc.timers.push(next_time_ns)
+}
+
+priv fn zc_increase_counter(mut zc: Zeroconf, counter: Counter, delta: i64) {
+    let key = counter.name()
+    let prev = zc.counters.get_cloned(key) ?? 0
+    zc.counters.insert(move key, prev + delta)
+}
+
+priv fn zc_set_counter(mut zc: Zeroconf, counter: Counter, value: i64) {
+    zc.counters.insert(counter.name(), value)
+}
+
+priv fn sat_ms_to_ns(ms: u64) -> u64 {
+    if ms > std.u64.MAX / NS_PER_MS {
+        std.u64.MAX
+    } else {
+        ms * NS_PER_MS
+    }
+}
+
+priv fn zc_schedule_ip_check(mut zc: Zeroconf, now_ns: u64) {
+    if zc.ip_check_interval_ms > 0 {
+        let t = sat_add_u64(now_ns, sat_ms_to_ns(zc.ip_check_interval_ms))
+        zc.next_ip_check_ns = .Some(t)
+        zc.timers.push(t)
+    } else {
+        zc.next_ip_check_ns = .None
+    }
+}
+
+priv fn zc_notify_monitors(mut zc: Zeroconf, event: DaemonEvent) {
+    let i: u64 = 0
+    while i < zc.monitors.len_linear() {
+        let send_res = zc.monitors.view_linear()[i].try_send(event.clone())
+        if send_res is .Err(.Closed { .. }) {
+            let removed = try { zc.monitors.swap_remove(i)? }
+            match move removed {
+                .Ok(m) => std.sync.Sink.release(move m)
+                .Err(_) => ()
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn zc_cleanup(mut zc: Zeroconf) needs { MdnsNet } {
+    let service_names = zc.my_services.keys()
+    let intf_keys = zc.my_intfs.keys()
+    for fullname in service_names {
+        if zc.my_services.remove(fullname) is .Some(info) {
+            for if_index in intf_keys {
+                let .Some(intf) = zc.my_intfs.get_cloned(if_index) else { continue }
+                if zc.ipv4_fd is .Some(fd4) {
+                    let _ = zc_unregister_service(mut zc, info, intf, fd4, true)
+                }
+                if zc.ipv6_fd is .Some(fd6) {
+                    let _ = zc_unregister_service(mut zc, info, intf, fd6, false)
+                }
+            }
+            zc.dns_registry_map.for_each_mut { _, mut reg =>
+                reg.forget_announced_service(fullname)
+            }
+        }
+    }
+
+    while !zc.service_queriers.is_empty_linear() {
+        if (try { zc.service_queriers.pop_linear()? }) is .Ok(sub) {
+            let _ = sub.sink.try_send(.SearchStopped(sub.ty_domain.clone()))
+            drop_service_sub(move sub)
+        }
+    }
+
+    while !zc.hostname_resolvers.is_empty_linear() {
+        if (try { zc.hostname_resolvers.pop_linear()? }) is .Ok(sub) {
+            let _ = sub.sink.try_send(.SearchStopped(sub.hostname_lower.clone()))
+            drop_hostname_sub(move sub)
+        }
+    }
+
+    zc.retransmissions.clear()
+    zc.delayed_responses.clear()
+}
+
+priv fn zeroconf_run(
+    mut zc: Zeroconf,
+    receiver: std.sync.Channel<Command>,
+) -> Option<std.sync.Sink<DaemonStatus>> needs {
+    MdnsNet, std.sys.Poll, std.sys.Clock, std.sys.Random
+} {
+    let start_now = std.sys.Clock.now()
+    zc_schedule_ip_check(mut zc, start_now)
+
+    let last_now = start_now
+    let last_wall_ns = std.time.wall_ns()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+
+    loop {
+        let now_ns = std.sys.Clock.now()
+        let timeout_ns: Option<u64> = if zc.timers.peek() is .Some(earliest) {
+            let rem = sat_sub_u64(earliest, now_ns)
+            .Some(if rem < NS_PER_MS { NS_PER_MS } else { rem })
+        } else {
+            .None
+        }
+
+        let wait_res = try { std.sys.Poll.wait(mut zc.poller, mut events, timeout_ns)? }
+        if wait_res is .Ok(_) {
+            zc_handle_poller_events(mut zc, events)
+        }
+
+        let after_poll = std.sys.Clock.now()
+        let wall_now_ns = std.time.wall_ns()
+        let wall_elapsed: Option<u64> = if wall_now_ns >= last_wall_ns {
+            .Some((wall_now_ns - last_wall_ns).to_u64())
+        } else {
+            .None
+        }
+        if slept_duration(sat_sub_u64(after_poll, last_now), wall_elapsed) is .Some(slept_ns) {
+            let aged_timers = zc.cache.age_records(slept_ns)
+            for t in aged_timers {
+                zc_add_timer(mut zc, t)
+            }
+        }
+        last_now = after_poll
+        last_wall_ns = wall_now_ns
+
+        zc.timers.pop_till(after_poll)
+        zc_expire_hostname_resolvers(mut zc, after_poll)
+
+        // Drain commands from channel.
+        loop {
+            match receiver.try_recv() {
+                .Ok(cmd) => {
+                    match move cmd {
+                        .Exit(resp) => {
+                            zc_cleanup(mut zc)
+                            return .Some(move resp)
+                        }
+                        other => {
+                            zc_exec_command(mut zc, move other)
+                        }
+                    }
+                }
+                .Err(.Empty) => break
+                .Err(.Closed) => {
+                    zc_cleanup(mut zc)
+                    return .None
+                }
+            }
+        }
+
+        // Execute due retransmissions.
+        let i: u64 = 0
+        while i < zc.retransmissions.len() {
+            if after_poll >= zc.retransmissions[i].next_time_ns {
+                if (try { zc.retransmissions.remove(i)? }) is .Ok(rerun) {
+                    zc_exec_scheduled(mut zc, move rerun.action)
+                }
+            } else {
+                i += 1
+            }
+        }
+
+        // Send due delayed shared responses (RFC 6762 §6).
+        let j: u64 = 0
+        while j < zc.delayed_responses.len() {
+            if after_poll >= zc.delayed_responses[j].next_time_ns {
+                if (try { zc.delayed_responses.remove(j)? }) is .Ok(resp) {
+                    zc_send_delayed_response(mut zc, move resp)
+                }
+            } else {
+                j += 1
+            }
+        }
+
+        // Refresh cached service and hostname records.
+        zc_refresh_active_services(mut zc)
+        let hr_query_count: i64 = 0
+        let hr_names: Vec<str> = []
+        let hr_view = zc.hostname_resolvers.view_linear()
+        for idx in 0..hr_view.len() {
+            hr_names.push(hr_view[idx].hostname_lower.clone())
+        }
+        let refresh_now = std.sys.Clock.now()
+        for host in hr_names {
+            let (due_queries, due_timers) = zc.cache.refresh_due_hostname_resolutions(host, refresh_now)
+            for t in due_timers.items_view() {
+                zc_add_timer(mut zc, t)
+            }
+            for pair in due_queries.items_view() {
+                zc_send_query(mut zc, pair.0, pair.1)
+                hr_query_count += 1
+            }
+        }
+        zc_increase_counter(mut zc, .CacheRefreshAddr, hr_query_count)
+
+        // Evict expired records and notify listeners.
+        let evict_now = std.sys.Clock.now()
+        zc_evict_expired_services(mut zc, evict_now)
+
+        let expired_addrs = zc.cache.evict_expired_addr(evict_now)
+        let exp_hosts = expired_addrs.keys()
+        for hostname in exp_hosts {
+            if expired_addrs.remove(hostname) is .Some(addrs) {
+                zc_push_hostname(mut zc, hostname, .AddressesRemoved {
+                    hostname: hostname.clone(),
+                    addresses: move addrs,
+                })
+                let insts = zc.cache.get_instances_on_host(hostname)
+                let inst_set: Set<str> = Set.new()
+                for inst in move insts {
+                    let _ = inst_set.insert(move inst)
+                }
+                zc_resolve_updated_instances(mut zc, inst_set)
+            }
+        }
+
+        // Handle active probes.
+        zc_probing_handler(mut zc)
+
+        // Process any invalid interface addresses detected while sending.
+        zc_process_pending_invalid_intfs(mut zc)
+
+        // Periodic host IP check.
+        if zc.next_ip_check_ns is .Some(check_at) && evict_now >= check_at {
+            zc_schedule_ip_check(mut zc, evict_now)
+            zc_check_ip_changes(mut zc)
+        }
+    }
+}
+
+priv fn zc_handle_poller_events(mut zc: Zeroconf, events: [std.sys.PollEvent]) needs {
+    MdnsNet, std.sys.Clock, std.sys.Random
+} {
+    // Cap per-tick socket drains so a local UDP flood cannot starve commands or timers.
+    let max_reads_per_tick: u64 = 64
+    for ev in events {
+        if ev.token.raw == WAKER_TOKEN {
+            continue
+        }
+        let reads: u64 = 0
+        while reads < max_reads_per_tick && zc_handle_read(mut zc, ev.token.raw) {
+            reads += 1
+        }
+    }
+}
+
+priv fn zc_handle_read(mut zc: Zeroconf, token_raw: u64) -> bool needs {
+    MdnsNet, std.sys.Clock, std.sys.Random
+} {
+    let is_ipv4 = token_raw == IPV4_SOCK_TOKEN
+    let fd_opt: Option<i32> = if is_ipv4 {
+        zc.ipv4_fd
+    } else if token_raw == IPV6_SOCK_TOKEN {
+        zc.ipv6_fd
+    } else {
+        .None
+    }
+    let .Some(fd) = fd_opt else { return false }
+
+    let max_size = max_pkt_absolute(is_ipv4)
+    let read_len = max_size + 1
+    let recv_res = try {
+        let slice = zc.recv_buf.items.slice_mut(0, read_len)
+        MdnsNet.recv_pktinfo(fd, !is_ipv4, mut slice)?
+    }
+    let .Ok(pkt) = recv_res else { return false }
+
+    if pkt.bytes_read > max_size {
+        return true
+    }
+
+    let if_idx = pkt.if_index
+    let intf_id: InterfaceId = InterfaceId {}
+    let intf_ok = false
+    if zc.my_intfs.get_view(if_idx) is .Some(my_intf) {
+        let family_enabled = if is_ipv4 {
+            my_intf.next_ifaddr_v4() is .Some(_)
+        } else {
+            my_intf.next_ifaddr_v6() is .Some(_)
+        }
+        if family_enabled {
+            intf_id = my_intf.interface_id()
+            intf_ok = true
+        }
+    }
+    if !intf_ok {
+        return true
+    }
+
+    let now_ns = std.sys.Clock.now()
+    let parsed = try { DnsIncoming.parse(zc.recv_buf.view_of()[0..pkt.bytes_read], move intf_id, now_ns)? }
+    if parsed is .Ok(msg) {
+        if msg.is_query() {
+            zc_handle_query(mut zc, move msg, if_idx, pkt.src_ip, pkt.src_port, pkt.dst_ip)
+        } else if msg.is_response() {
+            zc_handle_response(mut zc, move msg, if_idx)
+        }
+    }
+    true
+}
+
+priv fn zc_exec_command(mut zc: Zeroconf, move cmd: Command) needs {
+    MdnsNet, std.sys.Clock, std.sys.Random
+} {
+    match move cmd {
+        .Browse { ty_domain, sub_id, cache_only, sink, options } => {
+            zc_exec_browse_initial(mut zc, move ty_domain, sub_id, cache_only, move sink, options)
+        }
+        .ResolveHostname { hostname, sub_id, sink, timeout_ms } => {
+            zc_exec_resolve_hostname_initial(mut zc, move hostname, sub_id, move sink, timeout_ms)
+        }
+        .Register(info) => {
+            zc_register_service(mut zc, move info)
+            zc_increase_counter(mut zc, .Register, 1)
+        }
+        .Unregister { fullname_lower, resp } => {
+            zc_exec_unregister(mut zc, move fullname_lower, move resp)
+        }
+        .StopBrowse(ty_domain) => {
+            if zc_remove_service_sub(mut zc, ty_domain) is .Some(sub) {
+                let removed_insts: Vec<str> = []
+                if zc.cache.get_ptr(ty_domain) is .Some(recs) {
+                    for r in recs.view_of() {
+                        if r.record.ptr_alias() is .Some(a) {
+                            removed_insts.push(std.text.lower(a.to_owned()))
+                        }
+                    }
+                }
+                let active_hosts: Set<str> = Set.new()
+                let hr_view = zc.hostname_resolvers.view_linear()
+                for idx in 0..hr_view.len() {
+                    let _ = active_hosts.insert(hr_view[idx].hostname_lower.clone())
+                }
+                zc.cache.remove_service_type(ty_domain, active_hosts)
+                let stopped_insts: Set<str> = Set.new()
+                for inst_lower in removed_insts {
+                    if !zc.cache.has_ptr_for_instance(inst_lower) {
+                        let _ = zc.resolved.remove(inst_lower)
+                        let _ = zc.pending_resolves.remove(inst_lower)
+                        let _ = stopped_insts.insert(inst_lower.clone())
+                    }
+                }
+                if !stopped_insts.is_empty() {
+                    zc.retransmissions.retain { r =>
+                        if r.action is .Resolve { instance, .. } {
+                            !stopped_insts.contains(std.text.lower(instance))
+                        } else {
+                            true
+                        }
+                    }
+                }
+                let _ = sub.sink.try_send(.SearchStopped(move ty_domain))
+                drop_service_sub(move sub)
+            }
+        }
+        .StopResolveHostname(hostname) => {
+            let key = std.text.lower(hostname)
+            if zc_remove_hostname_sub(mut zc, key) is .Some(sub) {
+                let _ = sub.sink.try_send(.SearchStopped(move key))
+                drop_hostname_sub(move sub)
+            }
+        }
+        .GetMetrics(resp) => {
+            zc_exec_get_metrics(mut zc, move resp)
+        }
+        .GetStatus(resp) => {
+            let state = zc_running_state(zc)
+            let _ = resp.try_send(.Running(move state))
+            std.sync.Sink.release(move resp)
+        }
+        .Monitor(resp) => {
+            zc.monitors.push_linear(move resp)
+        }
+        .SetOption(opt) => {
+            zc_process_set_option(mut zc, move opt)
+        }
+        .GetOption(resp) => {
+            let val = DaemonOptionVal {
+                service_name_len_max: zc.service_name_len_max,
+                ip_check_interval_ms: zc.ip_check_interval_ms,
+            }
+            let _ = resp.try_send(move val)
+            std.sync.Sink.release(move resp)
+        }
+        .Verify { instance_fullname, timeout_ms } => {
+            zc_exec_verify(mut zc, move instance_fullname, timeout_ms, false)
+        }
+        .Exit(resp) => {
+            std.sync.Sink.release(move resp)
+        }
+    }
+}
+
+priv fn zc_exec_scheduled(mut zc: Zeroconf, move action: ScheduledAction) needs {
+    MdnsNet, std.sys.Clock, std.sys.Random
+} {
+    match move action {
+        .Browse { ty_domain, next_delay, sub_id, options } => {
+            zc_exec_browse_repeat(mut zc, move ty_domain, next_delay, sub_id, options)
+        }
+        .ResolveHostname { hostname, next_delay, sub_id } => {
+            zc_exec_resolve_hostname_repeat(mut zc, move hostname, next_delay, sub_id)
+        }
+        .RegisterResend { fullname, if_index } => {
+            let r = try { zc_exec_register_resend(mut zc, move fullname, if_index)? }
+            if r is .Err(IntfAddrInvalid { iface }) {
+                zc_queue_invalid_intfs(mut zc, [move iface])
+            }
+        }
+        .UnregisterResend { packet, if_index, is_ipv4 } => {
+            zc_exec_unregister_resend(mut zc, packet, if_index, is_ipv4)
+        }
+        .Resolve { instance, try_count } => {
+            let pending = zc_query_unresolved(mut zc, instance)
+            if pending && try_count < RESOLVE_MAX_TRY {
+                let delay_ms = RESOLVE_RETRY_BASE_MILLIS << try_count.to_u64()
+                let next_ns = sat_add_u64(std.sys.Clock.now(), delay_ms * NS_PER_MS)
+                zc_add_retransmission(mut zc, next_ns, .Resolve {
+                    instance: move instance,
+                    try_count: try_count + 1,
+                })
+            } else {
+                let _ = zc.pending_resolves.remove(std.text.lower(instance))
+            }
+        }
+        .Verify { instance, timeout_ms } => {
+            zc_exec_verify(mut zc, move instance, timeout_ms, true)
+        }
+    }
+}
+
+priv fn zc_format_intfs_summary(zc: Zeroconf) -> str {
+    let parts: Vec<str> = []
+    zc.my_intfs.for_each { idx, itf =>
+        parts.push("${itf.name} ($idx)")
+    }
+    "${parts.len()} interfaces [${std.text.join(parts, ", ")}]"
+}

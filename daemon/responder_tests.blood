@@ -1,0 +1,67 @@
+namespace mdns_sd
+
+test "validation, rename helpers, nsec synthesis, and min timer heap" {
+    assert name_change("foo._http._tcp.local.") == "foo (2)._http._tcp.local."
+    assert name_change("foo (2)._http._tcp.local.") == "foo (3)._http._tcp.local."
+    assert name_change("a\\.b._http._tcp.local.") == "a\\.b (2)._http._tcp.local."
+
+    assert hostname_change("box.local.") == "box-2.local."
+    assert hostname_change("box-2.local.") == "box-3.local."
+
+    check_domain_suffix("_http._tcp.local.")?
+    check_domain_suffix("_test._udp.local.")?
+    assert (try { check_domain_suffix("_http._tcp")? }) is .Err(_)
+
+    check_service_name("inst._my-svc._tcp.local.")?
+    assert (try { check_service_name("inst._bad--svc._tcp.local.")? }) is .Err(_)
+    assert (try { check_service_name("inst._-bad._tcp.local.")? }) is .Err(_)
+    assert (try { check_service_name("inst._123._tcp.local.")? }) is .Err(_)
+
+    check_hostname("my-host.local.")?
+    assert (try { check_hostname(".local.")? }) is .Err(_)
+    assert (try { check_hostname("my-host.com.")? }) is .Err(_)
+
+    // MinTimerHeap ordering
+    let heap = MinTimerHeap.new()
+    heap.push(500)
+    heap.push(100)
+    heap.push(300)
+    heap.push(200)
+    assert heap.pop() == .Some(100)
+    assert heap.pop() == .Some(200)
+    heap.pop_till(350)
+    assert heap.peek() == .Some(500)
+
+    // NSEC negative response when host only has IPv4 and client asks AAAA
+    let intf = make_test_intf(1, "en0", std.sys.Ipv4Addr.from_octets([192, 168, 1, 10]))
+    let svc = ServiceInfo.new("_http._tcp.local.", "web", "v4only.local.", "192.168.1.10", 80, TxtProperties.new())?
+    svc.set_status(1, .Announced)
+    let services: Map<str, ServiceInfo> = Map.new()
+    services.insert(std.text.lower(svc.fullname), move svc)
+    let reg = DnsRegistry.new()
+    let now: u64 = 5_000_000_000
+    let q = DnsQuestion.new("v4only.local.", .AAAA, CLASS_IN)
+    let empty_msg = DnsIncoming {
+        questions: [],
+        answers: [],
+        authorities: [],
+        additional: [],
+        id: 0,
+        flags: FLAGS_QR_QUERY,
+        num_questions: 0,
+        num_answers: 0,
+        num_authorities: 0,
+        num_additionals: 0,
+        interface_id: intf.interface_id(),
+    }
+    let out = DnsOutgoing.new(FLAGS_QR_RESPONSE | FLAGS_AA)
+    answer_hostname_question(services, intf, q, reg, mut out, empty_msg, now)
+    assert out.answers.len() == 1
+    assert out.answers[0].get_type() == .NSEC
+
+    // Empty instance label and 255-char (256-wire-byte) hostnames are rejected
+    assert (try { check_instance_label_length("._http._tcp.local.")? }) is .Err(_)
+    let lbl63 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let host256 = "$lbl63.$lbl63.$lbl63.$lbl63.local."
+    assert (try { check_hostname(host256)? }) is .Err(_)
+}

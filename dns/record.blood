@@ -250,8 +250,12 @@ pub fn DnsRecord.make(
     now_ns: u64,
     move data: DnsRecordData,
 ) -> DnsRecord {
-    let refresh_ns = get_expiration_time(now_ns, ttl, 80)
     let expires_ns = get_expiration_time(now_ns, ttl, 100)
+    let refresh_ns = if ttl > 1 {
+        get_expiration_time(now_ns, ttl, 80)
+    } else {
+        expires_ns
+    }
     DnsRecord {
         entry: DnsEntry.new(move name, ty, raw_class),
         ttl,
@@ -555,55 +559,16 @@ pub fn nsec_bitmap_types(type_bitmap: [u8]) -> Vec<u16> {
     results
 }
 
-/// Returns whether `other` matches `r` except TTL (including entry and rdata).
+/// Returns whether `other` matches `r` on name (case-insensitive), RR type,
+/// class (ignoring cache-flush bit), and RDATA (ignoring TTL and interface_id).
 pub fn DnsRecord.matches(r: DnsRecord, other: DnsRecord) -> bool {
-    if r.entry != other.entry {
+    if r.entry.ty != other.entry.ty || r.entry.class != other.entry.class {
         return false
     }
-    match r.data {
-        .Address { ip, interface_id } => {
-            if other.data is .Address { ip: o_ip, interface_id: o_id } {
-                ip == o_ip && interface_id == o_id
-            } else {
-                false
-            }
-        }
-        .Pointer { alias } => {
-            if other.data is .Pointer { alias: o_alias } {
-                alias == o_alias
-            } else {
-                false
-            }
-        }
-        .Srv { priority, weight, port, host } => {
-            if other.data is .Srv { priority: op, weight: ow, port: oport, host: ohost } {
-                host == ohost && port == oport && weight == ow && priority == op
-            } else {
-                false
-            }
-        }
-        .Txt { text } => {
-            if other.data is .Txt { text: otext } {
-                text == otext
-            } else {
-                false
-            }
-        }
-        .HostInfo { cpu, os } => {
-            if other.data is .HostInfo { cpu: ocpu, os: oos } {
-                cpu == ocpu && os == oos
-            } else {
-                false
-            }
-        }
-        .NSec { next_domain, type_bitmap } => {
-            if other.data is .NSec { next_domain: onext, type_bitmap: obm } {
-                next_domain == onext && type_bitmap == obm
-            } else {
-                false
-            }
-        }
+    if !std.text.eq_ignore_ascii_case(r.get_name().to_owned(), other.get_name().to_owned()) {
+        return false
     }
+    r.rrdata_match(other)
 }
 
 /// Returns whether `other` has identical rdata to `r` (ignoring name, class, TTL, interface_id).
@@ -613,11 +578,15 @@ pub fn DnsRecord.rrdata_match(r: DnsRecord, other: DnsRecord) -> bool {
             if other.data is .Address { ip: o_ip, .. } { ip == o_ip } else { false }
         }
         .Pointer { alias } => {
-            if other.data is .Pointer { alias: o_alias } { alias == o_alias } else { false }
+            if other.data is .Pointer { alias: o_alias } {
+                std.text.eq_ignore_ascii_case(alias, o_alias)
+            } else {
+                false
+            }
         }
         .Srv { priority, weight, port, host } => {
             if other.data is .Srv { priority: op, weight: ow, port: oport, host: ohost } {
-                host == ohost && port == oport && weight == ow && priority == op
+                std.text.eq_ignore_ascii_case(host, ohost) && port == oport && weight == ow && priority == op
             } else {
                 false
             }
@@ -630,7 +599,7 @@ pub fn DnsRecord.rrdata_match(r: DnsRecord, other: DnsRecord) -> bool {
         }
         .NSec { next_domain, type_bitmap } => {
             if other.data is .NSec { next_domain: onext, type_bitmap: obm } {
-                next_domain == onext && type_bitmap == obm
+                std.text.eq_ignore_ascii_case(next_domain, onext) && type_bitmap == obm
             } else {
                 false
             }
@@ -651,18 +620,41 @@ priv fn cmp_bytes(a: [u8], b: [u8]) -> Ordering {
     if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
 }
 
-priv fn cmp_str(a: str, b: str) -> Ordering {
-    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
-    for i in 0..min_len {
-        let ba = a.byte(i)
-        let bb = b.byte(i)
-        if ba < bb { return .Less }
-        if ba > bb { return .Greater }
+priv fn encode_uncompressed_name(name: str) -> Vec<u8> {
+    let labels = parse_escaped_name(name)
+    let out: Vec<u8> = []
+    for label in labels {
+        let len: u64 = if label.len() > MAX_LABEL_BYTES { MAX_LABEL_BYTES } else { label.len() }
+        out.push_byte(len.to_u8())
+        out.push_bytes(std.bytes.of_str(label)[0..len])
     }
-    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+    out.push_byte(0)
+    out
 }
 
-/// Byte-level comparison of `rdata` per RFC 6762 §8.2.
+priv fn encode_hinfo_wire(cpu: str, os: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let cpu_len: u64 = if cpu.len() > 255 { 255 } else { cpu.len() }
+    out.push_byte(cpu_len.to_u8())
+    out.push_bytes(std.bytes.of_str(cpu)[0..cpu_len])
+    let os_len: u64 = if os.len() > 255 { 255 } else { os.len() }
+    out.push_byte(os_len.to_u8())
+    out.push_bytes(std.bytes.of_str(os)[0..os_len])
+    out
+}
+
+priv fn encode_nsec_wire(next_domain: str, type_bitmap: [u8]) -> Vec<u8> {
+    let out = encode_uncompressed_name(next_domain)
+    if !type_bitmap.is_empty() {
+        let len: u64 = if type_bitmap.len() > 32 { 32 } else { type_bitmap.len() }
+        out.push_byte(0)
+        out.push_byte(len.to_u8())
+        out.push_bytes(type_bitmap[0..len])
+    }
+    out
+}
+
+/// Byte-level comparison of uncompressed `rdata` per RFC 6762 §8.2.
 pub fn DnsRecord.compare_rdata(r: DnsRecord, other: DnsRecord) -> Ordering {
     match r.data {
         .Address { ip, .. } => {
@@ -674,7 +666,7 @@ pub fn DnsRecord.compare_rdata(r: DnsRecord, other: DnsRecord) -> Ordering {
         }
         .Pointer { alias } => {
             if other.data is .Pointer { alias: o_alias } {
-                cmp_str(alias, o_alias)
+                cmp_bytes(encode_uncompressed_name(alias), encode_uncompressed_name(o_alias))
             } else {
                 .Greater
             }
@@ -687,7 +679,7 @@ pub fn DnsRecord.compare_rdata(r: DnsRecord, other: DnsRecord) -> Ordering {
                 if c2 != .Equal { return c2 }
                 let c3 = cmp_u16(port, oport)
                 if c3 != .Equal { return c3 }
-                cmp_str(host, ohost)
+                cmp_bytes(encode_uncompressed_name(host), encode_uncompressed_name(ohost))
             } else {
                 .Greater
             }
@@ -701,16 +693,14 @@ pub fn DnsRecord.compare_rdata(r: DnsRecord, other: DnsRecord) -> Ordering {
         }
         .HostInfo { cpu, os } => {
             if other.data is .HostInfo { cpu: ocpu, os: oos } {
-                let c = cmp_str(cpu, ocpu)
-                if c != .Equal { c } else { cmp_str(os, oos) }
+                cmp_bytes(encode_hinfo_wire(cpu, os), encode_hinfo_wire(ocpu, oos))
             } else {
                 .Greater
             }
         }
         .NSec { next_domain, type_bitmap } => {
             if other.data is .NSec { next_domain: onext, type_bitmap: obm } {
-                let c = cmp_str(next_domain, onext)
-                if c != .Equal { c } else { cmp_bytes(type_bitmap, obm) }
+                cmp_bytes(encode_nsec_wire(next_domain, type_bitmap), encode_nsec_wire(onext, obm))
             } else {
                 .Greater
             }
@@ -742,7 +732,7 @@ pub fn DnsRecord.rdata_print(r: DnsRecord) -> str {
         .Txt { text } => bytes_to_hex(text)
         .HostInfo { cpu, os } => "cpu: $cpu, os: $os"
         .NSec { next_domain, type_bitmap } => {
-            "next_domain: $next_domain, type_bitmap len: ${type_bitmap.len()}"
+            "next_domain: $next_domain, type_bitmap: ${bytes_to_hex(type_bitmap)}"
         }
     }
 }
